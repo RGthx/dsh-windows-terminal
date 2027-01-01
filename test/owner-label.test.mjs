@@ -45,7 +45,7 @@ test('子智能体没有父名称时省略“父”', () => {
   assert.equal(info.depth, null)
 })
 
-test('子智能体层级：一级 / 二级 / 三级 / 四级及更深', () => {
+test('子智能体层级：直接子代理 / 二级 / 三级 / 四级及更深', () => {
   assert.equal(formatOwnerLabel({ agent: 'a', parent: 'lead', origin: 'subagent', depth: 1 }).text, '对话（未命名） · 子智能体 a（父 lead）')
   assert.equal(formatOwnerLabel({ agent: 'a/b', parent: 'a', origin: 'subagent', depth: 2 }).text, '对话（未命名） · 二级子智能体 a/b（父 a）')
   assert.equal(formatOwnerLabel({ agent: 'a/b/c', parent: 'a/b', origin: 'subagent', depth: 3 }).text, '对话（未命名） · 三级子智能体 a/b/c（父 a/b）')

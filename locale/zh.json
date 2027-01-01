@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Windows Terminal 终端桥",
-    "description": "独立的持久终端插件：自己持有 PTY/屏幕并注册 wt_* 工具，支持 PowerShell 7、Windows PowerShell、cmd、Git Bash 与 WSL；Windows Terminal 作 TUI 前端（状态栏+F2交还/F3分离），侧栏面板实时管理与一键打开，并可注册 WT 配置。"
+    "description": "独立持久终端插件：自持 PTY/屏幕并注册 wt_* 工具，支持 PowerShell 7、Windows PowerShell、cmd、Git Bash、WSL；Windows Terminal 作 TUI 前端（F2 交还/F3 分离），侧栏面板显示对话标题、主/子智能体等可读归属并支持一键打开、关闭与配置 WT。"
   }
 }

@@ -1,7 +1,7 @@
 /**
  * dsh-windows-terminal — DSH Web/Desktop 客户端插件。
  *  - 右侧栏新增「Windows 终端」页：实时列出插件持有的终端、状态、控制者，提供
- *    打开 Windows Terminal / 新建 / 关闭 操作；
+ *    打开 Windows Terminal / 新建 / 关闭 操作，并显示可读归属、pid 等信息；
  *  - 会话标题栏右侧工具区增加一个入口按钮，一键打开该面板；
  *  - 面板内通过同源 HTTP(/api/wt-term/*) 与 Host 插件通信，1 秒轮询一次状态。
  */

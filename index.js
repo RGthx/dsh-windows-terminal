@@ -5,8 +5,9 @@
  *  - 自己通过 ctx.subprocess.spawnTerminal 启动并持有 PTY；
  *  - 自己用 @xterm/headless 维护可读屏幕；
  *  - 自己实现“打字即接管 / 交还 Agent”的控制权规则；
- *  - 自己向模型注册 wt_open / wt_send / wt_read / wt_list / wt_signal / wt_close；
- *  - 在 127.0.0.1 开临时端口 + 随机令牌，供 Windows Terminal 侧 dsh-term 客户端 attach。
+ *  - 自己向模型注册 wt_open / wt_shells / wt_send / wt_wait / wt_read / wt_list / wt_signal / wt_close；
+ *  - 按 Agent 会话归属终端并生成用户可读标签（对话标题、主/子智能体、同父序号）；
+ *  - 在 127.0.0.1 开临时端口 + 随机令牌，供 Windows Terminal 侧 dsh-term 客户端与侧栏 HTTP 接口使用。
  */
 import net from 'node:net'
 import fs from 'node:fs'
@@ -238,11 +239,12 @@ export function apply(ctx) {
   const readOwnerMeta = (agent) => {
     const meta = { agent: null, parent: null, origin: null, title: null, depth: null, parentSessionId: null, siblingIndex: null, siblingCount: null }
     if (!agent) return meta
+    let pathDepth = null
     try {
       const names = ctx.get('subagents')?.namesOf?.(agent)
       if (names && typeof names.self === 'string' && names.self.length > 0) meta.agent = names.self
       if (names && typeof names.parent === 'string' && names.parent.length > 0) meta.parent = names.parent
-      if (names && typeof names.self === 'string' && names.self.length > 0) meta.pathDepth = names.self.split('/').length
+      if (names && typeof names.self === 'string' && names.self.length > 0) pathDepth = names.self.split('/').length
     } catch (error) {
       diag('owner-names-failed', error)
     }
@@ -251,7 +253,7 @@ export function apply(ctx) {
       if (header?.origin) meta.origin = header.origin
       if (header?.parentSession) meta.parentSessionId = String(header.parentSession)
       if (Number.isInteger(header?.delegationDepth) && header.delegationDepth > 0) meta.depth = header.delegationDepth
-      else if (header?.origin === 'subagent') meta.depth = Number.isInteger(meta.pathDepth) && meta.pathDepth > 0 ? meta.pathDepth : 1
+      else if (header?.origin === 'subagent') meta.depth = Number.isInteger(pathDepth) && pathDepth > 0 ? pathDepth : 1
       const title = resolveDialogueTitle(agent.session)
       if (title !== null) meta.title = title
     } catch (error) {
@@ -260,7 +262,7 @@ export function apply(ctx) {
     return meta
   }
 
-  /** 同父下第几个子代理（1-based）/共几个：读父会话的 subagentCatalog 顺序（创建顺序，追加稳定）。 */
+  /** 父会话子代理目录的短期缓存（800ms），用于同级序号排序与计数。 */
   const siblingCache = new Map()
   const listDirectSiblings = async (parentSessionId, useCache = true) => {
     const subagents = ctx.get('subagents')
@@ -276,7 +278,7 @@ export function apply(ctx) {
   /**
    * 计算“同父下当前拥有终端的子代理”序号（1/3、2/3…）：只统计当前终端列表里出现的同级子代理，
    * 排序按父会话 subagentCatalog（创建顺序）优先、找不到目录项时按终端创建时间。
-   * DSH 的完整子代理目录会包含历史已结束的子代理，直接拿目录下标会出现 7/9 这种对用户无意义的编号。
+   * 不直接使用完整目录下标，因为目录包含历史上已结束的子代理。
    */
   const refreshSiblingOrdinals = async (terms) => {
     const groups = new Map()
