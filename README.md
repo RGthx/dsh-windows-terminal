@@ -20,6 +20,8 @@ plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.1"
 
 也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效。
 
+注意：如果同一 profile 之前用本地 `link:` 安装过，从本地 link 切换到 GitHub 安装后请**重启 DSH**，让 Host 丢弃缓存的旧本地模块路径；运行中的 Host 可能继续从旧目录导入（旧目录删除后会报找不到依赖）。全新 profile 或新机器没有这个缓存，可直接安装使用。
+
 随后注册 Windows Terminal 配置：在 DSH 侧栏「Windows 终端」面板点 **注册 WT 配置**，或运行已安装副本的 CLI（默认 desktop profile 路径如下，按实际 profile 调整）：
 
 ```bat
