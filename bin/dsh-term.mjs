@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline/promises'
+import { fileURLToPath } from 'node:url'
 import { isUserInputSequence } from '../lib/input.mjs'
 
 const ENDPOINT_FILE = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'dsh-windows-terminal', 'endpoint.json')
@@ -99,7 +100,7 @@ function connect() {
     })
     socket.once('connect', () => {
       connected = true
-      socket.write(JSON.stringify({ op: 'hello', token: ep.token }) + '\n')
+      socket.write(JSON.stringify({ op: 'hello', token: ep.token, cliPath: fileURLToPath(import.meta.url) }) + '\n')
       const next = () => new Promise((res, rej) => {
         if (queue.length > 0) { res(queue.shift()); return }
         if (socketError) { const error = socketError; socketError = null; rej(error); return }
@@ -246,6 +247,7 @@ async function wtProfileCommand(action) {
 
 async function doctorCommand() {
   let ok = true
+  console.log(`     CLI: ${fileURLToPath(import.meta.url)}`)
   const nodeMajor = Number(process.versions.node.split('.')[0])
   console.log(`${nodeMajor >= 18 ? 'OK  ' : 'FAIL'} Node: ${process.version}（要求 >= 18）`)
   if (nodeMajor < 18) ok = false

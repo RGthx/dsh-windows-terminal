@@ -726,6 +726,17 @@ export function apply(ctx) {
   /* ------------------------- 侧栏前端使用的 HTTP 接口 ------------------------- */
 
   const cliPath = fileURLToPath(new URL('./bin/dsh-term.mjs', import.meta.url))
+  // Host 模块 URL 在某些场景（从本地 link 切换为远端安装、未重启 Host）可能仍指向旧目录；
+  // CLI 连接时会上报自己的实际脚本路径，优先使用该存在的路径来启动终端 / 写 WT fragment。
+  let preferredCliPath = ''
+  const isUsableCliPath = (candidate) => {
+    try {
+      return typeof candidate === 'string' && candidate.length > 0
+        && path.basename(candidate).toLowerCase() === 'dsh-term.mjs'
+        && fs.existsSync(candidate)
+    } catch { return false }
+  }
+  const effectiveCliPath = () => (isUsableCliPath(preferredCliPath) ? preferredCliPath : cliPath)
 
   /** 从 DSH Host 启动 Windows Terminal 并让新版 TUI 客户端接入这个终端。 */
   const launchWindowsTerminal = async (term) => {
@@ -738,9 +749,13 @@ export function apply(ctx) {
     const local = process.env.LOCALAPPDATA
     const alias = local ? path.join(local, 'Microsoft', 'WindowsApps', 'wt.exe') : undefined
     const wtExe = alias !== undefined && fs.existsSync(alias) ? alias : 'wt.exe'
+    const clientScript = effectiveCliPath()
+    if (!isUsableCliPath(clientScript)) {
+      return { ok: false, error: `找不到终端客户端脚本：${clientScript}。请运行已安装副本的 dsh-term 或重新安装插件。` }
+    }
     // 不带 -w -1：冷启动（没有 Windows Terminal 窗口）时 -w -1 会偶发丢失 new-tab 的命令参数，
     // 只开出默认窗口；默认窗口行为在冷启动时会新建窗口，已有窗口时在最近窗口开新标签。
-    const args = ['new-tab', '--title', `DSH 终端 · ${term.title}`, '--', nodeExe, cliPath, 'attach', term.id]
+    const args = ['new-tab', '--title', `DSH 终端 · ${term.title}`, '--', nodeExe, clientScript, 'attach', term.id]
     const spawnOnce = () => new Promise((resolve) => {
       let settled = false
       let child
@@ -792,13 +807,17 @@ export function apply(ctx) {
     } catch (error) {
       throw new Error(`找不到 node.exe，无法写入 Windows Terminal 配置：${error instanceof Error ? error.message : String(error)}`)
     }
+    const clientScript = effectiveCliPath()
+    if (!isUsableCliPath(clientScript)) {
+      throw new Error(`找不到终端客户端脚本：${clientScript}。请运行已安装副本的 dsh-term 或重新安装插件。`)
+    }
     const file = wtFragmentFile()
     const fragment = {
       $schema: 'https://aka.ms/terminal-profiles-schema',
       profiles: [{
         name: 'DSH 终端',
         guid: '{d5b0f6e2-8a1c-4c3e-9f7a-2b6c9d1e4f52}',
-        commandline: `"${nodeExe}" "${cliPath}" attach`,
+        commandline: `"${nodeExe}" "${clientScript}" attach`,
         startingDirectory: os.homedir(),
         tabTitle: 'DSH 终端',
         hidden: false,
@@ -1213,6 +1232,7 @@ export function apply(ctx) {
         if (!authed) {
           if (message.op === 'hello' && tokenEquals(message.token, token)) {
             authed = true
+            if (isUsableCliPath(message.cliPath)) preferredCliPath = message.cliPath
             send({ op: 'ready', bridge: 'dsh-windows-terminal', version: 2 })
           } else {
             send({ op: 'error', message: '认证失败' })

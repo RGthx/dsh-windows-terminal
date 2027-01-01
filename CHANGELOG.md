@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.1 — 2027-01-02
+
+- 支持仅从 GitHub 安装（`plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#<tag|commit>"`）：README 增加直接安装与用 profile 安装副本注册 WT 配置的说明；CI 与单测照常。
+- 修复从本地 link 切换为远端 git 安装后、Host 未重启时 WT fragment 与「打开 Windows Terminal」仍引用旧本地仓库路径的问题：CLI 在 `hello` 中上报自身脚本路径，Host 生成 fragment / 启动终端时优先使用该存在且名为 `dsh-term.mjs` 的路径（本地仓库删除后仍可用）。
+- `doctor` 额外打印当前使用的 CLI 脚本路径。
+
 ## 0.6.0 — 2027-01-02
 
 - 可读归属标签：`wt_open` 记录对话标题（`sessionTitle`，子智能体上溯到顶层对话）、智能体名称与父名称（`subagents.namesOf`）、层级（`delegationDepth`）；`wt_list`、`dsh-term list` 与侧栏卡片显示 `归属: …`，`/api/wt-term/list` 增加 `ownerInfo`。

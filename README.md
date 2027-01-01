@@ -15,10 +15,18 @@ DeepSeek Harness 的独立持久终端插件：插件自己持有 PTY、维护�
 本包是纯 JavaScript，没有构建步骤；DSH 插件管理器支持 git 安装 spec，pnpm 会自动拉取仓库并安装运行时依赖（`@xterm/headless`、`@xterm/addon-serialize`）：
 
 ```
-plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.0"
+plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.1"
 ```
 
-也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效；再用 `bin\dsh-term.cmd wt-profile install`（或侧栏按钮）注册 Windows Terminal 配置。卸载/更新由 DSH 插件管理器完成，不需要保留或编译本地源码。
+也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效。
+
+随后注册 Windows Terminal 配置：在 DSH 侧栏「Windows 终端」面板点 **注册 WT 配置**，或运行已安装副本的 CLI（默认 desktop profile 路径如下，按实际 profile 调整）：
+
+```bat
+node "%USERPROFILE%\.dsh\profiles\desktop\node_modules\dsh-windows-terminal\bin\dsh-term.mjs" wt-profile install
+```
+
+Host 会优先使用最近连接的已安装 CLI 的实际脚本路径来写 fragment 与启动 Windows Terminal；本地仓库被删除不影响使用。卸载/更新由 DSH 插件管理器完成，不需要保留或编译本地源码。
 
 ### 从本地源码安装（开发时）
 
