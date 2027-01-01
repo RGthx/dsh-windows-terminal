@@ -17,6 +17,8 @@ import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
 import { spawn, execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { splitCpr, visibleText } from './lib/cpr.mjs'
+import { decideWait, isEchoOnly, lastContentLine, lastLineIsPrompt, WAIT_DEFAULTS } from './lib/wait.mjs'
 
 const require = createRequire(import.meta.url)
 const { Terminal } = require('@xterm/headless')
@@ -115,9 +117,21 @@ function pageLines(lines, { offset = 0, count = 60, maxBytes = 65536 } = {}) {
   }
 }
 
-function screenPage(term, options) {
+function screenLines(term) {
   const buffer = term.screen.buffer.active
-  return pageLines(renderLines(buffer, 0, lastContentRow(buffer) + 1), options)
+  return renderLines(buffer, 0, lastContentRow(buffer) + 1)
+}
+
+function screenPage(term, options) {
+  return pageLines(screenLines(term), options)
+}
+
+/** 屏幕上“可见内容 + 光标位置”的轻量指纹：只有它变化才说明有新的可见输出或回显。 */
+function screenSignature(term) {
+  const buffer = term.screen.buffer.active
+  const last = lastContentRow(buffer)
+  const line = buffer.getLine(last)
+  return `${last}:${line ? line.translateToString(true) : ''}:${buffer.cursorX}:${buffer.cursorY}`
 }
 
 /* --------------------------------- 插件体 --------------------------------- */
@@ -311,11 +325,12 @@ export function apply(ctx) {
       control: origin === 'agent' ? 'agent' : 'user',
       state: 'running',
       exitCode: null,
-      pid: handle.pid,
+      pid: Number.isFinite(handle.pid) && handle.pid > 0 ? handle.pid : null,
       handle,
       screen,
       serializer,
       sequence: 0,
+      cprCarry: '',
       followers: new Set(),
       writeChain: Promise.resolve(),
       lastActivity: Date.now(),
@@ -328,20 +343,16 @@ export function apply(ctx) {
     handle.output.on('data', (chunk) => {
       const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
       if (text.length === 0) return
-      term.lastActivity = Date.now()
       // 终端查询（主要是 PSReadLine 的 ESC[6n 光标位置查询）由 Host 用无头屏幕的光标直接回答，
       // 不转发给 Windows Terminal：既让远端程序拿到正确坐标，也避免终端自动回包被当作用户输入。
-      const pieces = []
-      let rest = text
-      let index
-      while ((index = rest.indexOf('\x1b[6n')) !== -1) {
-        if (index > 0) pieces.push({ kind: 'text', data: rest.slice(0, index) })
-        pieces.push({ kind: 'cpr' })
-        rest = rest.slice(index + 4)
-      }
-      if (rest.length > 0) pieces.push({ kind: 'text', data: rest })
-      const visible = pieces.filter((piece) => piece.kind === 'text').map((piece) => piece.data).join('')
+      // 查询可能跨 chunk：splitCpr 把仍是 ESC[6n 前缀的块尾留在 cprCarry，等下一块拼起来再判断。
+      const { pieces, carry } = splitCpr(term.cprCarry, text)
+      term.cprCarry = carry
+      if (pieces.length === 0) return // 只有被扣留的前缀，等下一块
+      const visible = visibleText(pieces)
       if (visible.length > 0) {
+        // 纯光标查询不算“屏幕活动”；是否真的出现新输出/回显由 screenSignature 判断。
+        term.lastActivity = Date.now()
         broadcastFrame(term, { type: 'output', sequence: ++term.sequence, data: visible })
       }
       term.writeChain = term.writeChain.then(async () => {
@@ -357,7 +368,7 @@ export function apply(ctx) {
             try { await term.handle.write(`\x1b[${row};${col}R`) } catch {}
           }
         }
-      })
+      }).catch(() => {})
     })
     handle.output.on('error', () => {})
     handle.done.then((outcome) => {
@@ -387,26 +398,71 @@ export function apply(ctx) {
     broadcastState(term)
   }
 
-  const waitSettled = async (term, quietMs = 350, timeoutMs = 12000, since = Date.now()) => {
-    let sawActivity = false
+  const clampWaitTimeout = (value, fallback) => {
+    const number = Number(value)
+    if (!Number.isFinite(number)) return fallback
+    return Math.min(Math.max(100, Math.trunc(number)), 300000)
+  }
+
+  /**
+   * 等待终端稳定，判定规则见 lib/wait.mjs 的 decideWait。
+   *  - mode 'send'   wt_send 用：必须见到发送后的新输出；只看到命令回显时继续等提示符。
+   *  - mode 'settle' wt_wait 默认：当前已安静或前台忙即返回，提示符优先。
+   *  - mode 'prompt' wt_wait until=prompt：只等提示符（或退出/超时）。
+   */
+  const waitSettled = async (term, options = {}) => {
+    const mode = options.mode ?? 'send'
+    const timeoutMs = options.timeoutMs ?? 12000
+    const started = Date.now()
+    const baseline = options.baseline
     for (;;) {
       if (term.state !== 'running') return 'session_exit'
-      const now = Date.now()
-      if (term.lastActivity > since) sawActivity = true
-      if (now - term.lastActivity >= quietMs && (sawActivity || now - since >= 1200)) return 'inferred_idle'
-      if (now - since >= timeoutMs) return 'timeout'
-      await sleep(40)
+      await term.writeChain
+      let activity = 'unknown'
+      try {
+        const observed = await term.handle.inspectActivity()
+        if (observed && (observed.state === 'busy' || observed.state === 'idle')) activity = observed.state
+      } catch {}
+      const lines = screenLines(term)
+      const sawActivity = baseline !== undefined && screenSignature(term) !== baseline
+      const decision = decideWait({
+        running: true,
+        mode,
+        now: Date.now(),
+        waitStartedAt: started,
+        lastActivity: term.lastActivity,
+        sawActivity,
+        activity,
+        promptReady: lastLineIsPrompt(term.shellId, lines),
+        echoOnly: mode === 'send' && options.echoText !== undefined ? isEchoOnly(lines, options.echoText) : false,
+        quietMs: WAIT_DEFAULTS.quietMs,
+        promptQuietMs: WAIT_DEFAULTS.promptQuietMs,
+        busyQuietMs: WAIT_DEFAULTS.busyQuietMs,
+        noActivityMs: WAIT_DEFAULTS.noActivityMs,
+        timeoutMs,
+      })
+      if (decision.done) return decision.result
+      await sleep(60)
     }
   }
 
-  /** 等新终端打出第一批输出并安静下来（shell 启动完成），最多等 timeoutMs。 */
+  /**
+   * 等新终端就绪：优先识别 shell 提示符；提示符识别不到时退回“首批输出后安静 500ms”。
+   * 返回 prompt / quiet / exit / timeout。
+   */
   const waitForStartup = async (term, timeoutMs = 8000) => {
     const started = Date.now()
     while (Date.now() - started < timeoutMs) {
-      if (term.state !== 'running') return
-      if (term.lastActivity > started && Date.now() - term.lastActivity >= 200) return
-      await sleep(50)
+      if (term.state !== 'running') return 'exit'
+      await term.writeChain
+      const now = Date.now()
+      const lines = screenLines(term)
+      if (lastLineIsPrompt(term.shellId, lines) && now - term.lastActivity >= 150) return 'prompt'
+      // 只有屏幕真的出现了内容，才把“安静”当作启动完成；纯 ANSI 控制序列（清屏、隐藏光标）期间屏幕仍为空。
+      if (lastContentLine(lines).trim().length > 0 && now - term.lastActivity >= 500) return 'quiet'
+      await sleep(60)
     }
+    return 'timeout'
   }
 
   const closeTerminal = async (term) => {
@@ -611,7 +667,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_open',
-    description: 'Open a new persistent terminal owned by the dsh-windows-terminal plugin (shown in Windows Terminal via the plugin\'s own clients). Returns a terminal id. State survives across tool calls; the user can type in Windows Terminal at any time to take over, and Ctrl-b h hands it back.',
+    description: 'Open a new persistent terminal owned by the dsh-windows-terminal plugin (shown in Windows Terminal via the plugin\'s own clients). Returns a terminal id. State survives across tool calls; the user can type in Windows Terminal at any time to take over, and pressing F2 there hands control back to the Agent (if the status bar asks to confirm, F2 again). Reports ready=prompt (shell prompt detected), ready=quiet (output settled but prompt not recognized) or ready=timeout (still starting; try wt_read/wt_wait).',
     parameters: {
       type: 'object',
       properties: {
@@ -630,12 +686,12 @@ export function apply(ctx) {
       let where = base
       if (typeof args.cwd === 'string' && args.cwd.length > 0) where = path.resolve(base, args.cwd)
       const term = await createTerminal({ title: args.title, cwd: where, cols: args.cols, rows: args.rows, origin: 'agent', shellId: args.shell })
-      await waitForStartup(term)
+      const ready = await waitForStartup(term)
       await term.writeChain
       const page = screenPage(term, { count: 12, maxBytes: 16384 })
       return {
         id: term.id,
-        text: `opened terminal ${term.id}\ntitle: ${term.title}\nshell: ${term.shellName}\npid: ${term.pid}\ncontrol: ${term.control}\ncwd: ${term.cwd}\nsize: ${term.cols}x${term.rows}${page.text.length > 0 ? `\n---\n${page.text}` : ''}`,
+        text: `opened terminal ${term.id}\ntitle: ${term.title}\nshell: ${term.shellName}\npid: ${term.pid ?? 'unknown'}\ncontrol: ${term.control}\ncwd: ${term.cwd}\nsize: ${term.cols}x${term.rows}\nready: ${ready}${page.text.length > 0 ? `\n---\n${page.text}` : ''}`,
       }
     },
   })
@@ -657,7 +713,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_send',
-    description: 'Send text to a dsh-windows-terminal terminal. Enter is submitted by default; the call waits briefly for output to go quiet and returns the rendered screen tail. Fails while the user controls the terminal (type in Windows Terminal to take over; Ctrl-b h there hands it back).',
+    description: 'Send text to a dsh-windows-terminal terminal. Enter is submitted by default. Waits for the command to settle and returns the rendered screen tail; the wait value tells you what happened: wait=prompt means the shell prompt is back (command finished, including after a delay with no output); wait=inferred_idle means output went quiet without a recognized prompt (e.g. Read-Host or ssh asking for input - read the screen); wait=busy means output paused while a foreground program is still running; wait=no_output means nothing came back within the grace period; wait=timeout means it was still unsettled when timeoutMs elapsed (use wt_wait to keep waiting, optionally until=prompt, or wt_read). Fails while the user controls the terminal (the user types in Windows Terminal to take over; pressing F2 there hands control back to the Agent, F2 again if asked to confirm).',
     parameters: {
       type: 'object',
       properties: {
@@ -665,6 +721,7 @@ export function apply(ctx) {
         text: { type: 'string', description: 'UTF-8 text to write to the terminal.' },
         submit: { type: 'boolean', description: 'Submit Enter after the text (default true). Set false for control characters or incomplete REPL input.' },
         lines: { type: 'integer', description: 'How many newest logical screen lines to return (default 60).' },
+        timeoutMs: { type: 'integer', description: 'How long to wait for the command to settle, in milliseconds (default 12000, max 300000). Returns earlier once the wait result is known.' },
       },
       required: ['id', 'text'],
       additionalProperties: false,
@@ -676,12 +733,46 @@ export function apply(ctx) {
       if (found.error !== undefined) throw new Error(found.error)
       const term = found.term
       if (term.state !== 'running') throw new Error('terminal is not running')
-      if (term.control !== 'agent') throw new Error('The user has taken over this terminal; use wt_read to look, or wait until the user hands it back (Ctrl-b h in Windows Terminal).')
+      if (term.control !== 'agent') throw new Error('The user has taken over this terminal; use wt_read to look, or wait until the user hands it back (press F2 in the attached Windows Terminal client; if asked to confirm, F2 again).')
       const submit = args.submit !== false
-      term.lastActivity = Date.now()
-      const since = term.lastActivity
-      await term.handle.write(String(args.text) + (submit ? '\r' : ''))
-      const wait = await waitSettled(term, 350, 12000, since)
+      const text = String(args.text)
+      const timeoutMs = clampWaitTimeout(args.timeoutMs, 12000)
+      const baseline = screenSignature(term)
+      await term.handle.write(text + (submit ? '\r' : ''))
+      const wait = await waitSettled(term, { mode: 'send', timeoutMs, baseline, echoText: submit ? text : undefined })
+      await term.writeChain
+      const page = screenPage(term, { count: args.lines ?? 60, maxBytes: 65536 })
+      return {
+        id: term.id,
+        wait,
+        text: `${page.text}\n[terminal ${term.id.slice(0, 8)} | state=${term.state} control=${term.control} wait=${wait}]`,
+      }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'wt_wait',
+    description: 'Wait for a dsh-windows-terminal terminal without writing to it. until="settled" (default) returns as soon as the terminal is quiet: wait=prompt (shell prompt returned), wait=inferred_idle (quiet but prompt not recognized), or wait=busy (a foreground program is still running but its output paused). until="prompt" is meant for long-running commands: it waits until a recognized shell prompt returns (wait=prompt), the terminal exits (wait=session_exit), or timeoutMs elapses (wait=timeout); use it after wt_send returned wait=timeout or wait=busy when you need the command to finish. Read-only: it works while the user controls the terminal and never changes control. Returns the rendered screen tail.',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Terminal id (or unique prefix).' },
+        until: { type: 'string', enum: ['settled', 'prompt'], description: 'What to wait for: "settled" (default) or "prompt" (recognized shell prompt returned, for long-running commands).' },
+        timeoutMs: { type: 'integer', description: 'Maximum wait in milliseconds (default 15000, max 300000).' },
+        lines: { type: 'integer', description: 'How many newest logical screen lines to return (default 60).' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    output: { schema: OUTPUT_SCHEMA, render },
+    async execute(args, exec) {
+      requireAgent(exec)
+      const found = findTerminal(String(args.id))
+      if (found.error !== undefined) throw new Error(found.error)
+      const term = found.term
+      const timeoutMs = clampWaitTimeout(args.timeoutMs, 15000)
+      const mode = args.until === 'prompt' ? 'prompt' : 'settle'
+      const wait = await waitSettled(term, { mode, timeoutMs })
       await term.writeChain
       const page = screenPage(term, { count: args.lines ?? 60, maxBytes: 65536 })
       return {
@@ -729,7 +820,7 @@ export function apply(ctx) {
       requireAgent(exec)
       const all = [...terminals.values()]
       if (all.length === 0) return { text: 'no terminals' }
-      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid}  ${t.cwd}`).join('\n')
+      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
       return { text }
     },
   })

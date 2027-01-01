@@ -1,10 +1,13 @@
 {
   "name": "dsh-windows-terminal",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "MIT",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "windows-terminal", "persistent-terminal", "wsl"],
   "engines": { "node": ">=18" },
+  "scripts": {
+    "test": "node --test test/cpr.test.mjs test/input.test.mjs test/wait.test.mjs"
+  },
   "description": "Standalone persistent terminals for DeepSeek Harness with a Windows Terminal TUI client and a sidebar manager.",
   "type": "module",
   "exports": {
@@ -17,12 +20,14 @@
   "files": [
     "index.js",
     "client.js",
+    "lib",
     "bin",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {

@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline/promises'
+import { isUserInputSequence } from '../lib/input.mjs'
 
 const ENDPOINT_FILE = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'dsh-windows-terminal', 'endpoint.json')
 
@@ -339,12 +340,6 @@ async function attachCommand(arg, createNew = false, shellId) {
     if (finished || buf.length === 0) return
     c.send({ op: 'input', data: buf.toString('utf8'), typed })
   }
-  /** CSI 序列只有在形似用户按键时才算 typed；其它（终端应答/报告/鼠标/焦点等）一律不算用户输入。 */
-  const isUserInputSequence = (seq) => (
-    /^\x1b\[[0-9]*(?:;[0-9]+)*[ABCDHF]$/.test(seq) // 方向键 / Home / End（含修饰键）
-    || /^\x1b\[(?:[1-8]|1[5-9]|2[0-4])~$/.test(seq) // Insert/Delete/PageUp/PageDown/F5-F12
-    || /^\x1b\[20[01]~$/.test(seq) // bracketed paste 起止标记
-  )
   const sendHandBack = (confirmed) => { c.send({ op: 'handBack', confirmed }) }
 
   const handleKey = (name) => {

@@ -15,6 +15,8 @@
 | `index.js` | DSH Host 插件：`ctx.subprocess.spawnTerminal` 起 PTY；`@xterm/headless` + `@xterm/addon-serialize` 维护可读屏幕与快照；注册 `wt_*` 工具；自己实现控制权；在 `127.0.0.1` 开临时端口 + 随机令牌（写到 `~/.dsh/dsh-windows-terminal/endpoint.json`）供 Windows Terminal 客户端接入 |
 | `client.js` | DSH Web/Desktop 客户端：右侧栏新增「Windows 终端」页（实时列出终端、状态、控制者，提供打开 / 新建 / 关闭操作和 shell 选择），会话标题栏加一个「Windows 终端」入口按钮，可一键注册/移除 Windows Terminal 配置 |
 | `bin/dsh-term.mjs` / `bin/dsh-term.cmd` | Windows Terminal 侧客户端（Node 18+，零额外依赖）：alt-screen 渲染快照与实时输出、原始模式转发按键 |
+| `lib/` | 纯逻辑模块（无 I/O，可单测）：`cpr.mjs` 流式拦截 `ESC[6n`、`input.mjs` 输入序列分类、`wait.mjs` 提示符识别与等待判定 |
+| `test/` | `node:test` 自动化测试：CPR 任意分块、输入分类、等待状态机与提示符识别（`npm test`） |
 | Windows Terminal fragment | 由 `dsh-term wt-profile install` 或侧栏按钮写入 `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\dsh-windows-terminal\dsh-windows-terminal.json`：新标签菜单出现「DSH 终端」配置 |
 
 运行时依赖 `@xterm/headless`、`@xterm/addon-serialize`（已在本目录 `node_modules` 安装）。
@@ -24,12 +26,26 @@
 | 工具 | 作用 |
 | --- | --- |
 | `wt_shells()` | 列出本机可用 shell：PowerShell 7（`pwsh`）、Windows PowerShell（`powershell`）、cmd、Git Bash、WSL 发行版（`wsl:<发行版>`） |
-| `wt_open(title?, cwd?, cols?, rows?, shell?)` | 新建一个 Agent 终端（`origin=agent`、`control=agent`），`shell` 取 `wt_shells` 的 id，省略则优先 PowerShell 7；返回终端 id 与初始屏幕 |
-| `wt_send(id, text, submit?, lines?)` | 向终端写入（默认回车），等输出安静后返回屏幕尾部；`control=user` 时**拒绝** |
+| `wt_open(title?, cwd?, cols?, rows?, shell?)` | 新建一个 Agent 终端（`origin=agent`、`control=agent`），`shell` 取 `wt_shells` 的 id，省略则优先 PowerShell 7；返回终端 id、`ready`（`prompt` 识别到提示符 / `quiet` 输出已安静但提示符未识别 / `timeout` 仍在启动）与初始屏幕 |
+| `wt_send(id, text, submit?, lines?, timeoutMs?)` | 向终端写入（默认回车），等待命令稳定后返回屏幕尾部与 `wait` 结果（见下）；`timeoutMs` 默认 12000、最大 300000；`control=user` 时**拒绝** |
+| `wt_wait(id, until?, timeoutMs?, lines?)` | 只读等待：`until=settled`（默认）在当前安静/忙即返回；`until=prompt` 用于长命令，等到识别到 shell 提示符返回（`wait=prompt`）或超时；不写入、不改控制权，`control=user` 时也可用 |
 | `wt_read(id, lines?, offset?)` | 只读查看渲染屏幕（含回滚），任何控制状态下都可用 |
 | `wt_list()` | 列出本插件持有的全部终端：id、状态、控制者、来源、尺寸、标题、pid、cwd |
 | `wt_signal(id, signal)` | 向前台进程组发 SIGINT/SIGTERM/SIGTSTP/SIGHUP；`control=user` 时拒绝 |
 | `wt_close(id)` | 关闭终端并终止其进程范围，断开已接入的 Windows Terminal 客户端 |
+
+### `wait` 结果的含义
+
+`wt_send` / `wt_wait` 的尾部会显示 `wait=<结果>`：
+
+- `prompt`：识别到 shell 提示符已返回，命令完成（包括“先安静、几秒后才出结果”的命令，如 `Start-Sleep 2; echo done`）；
+- `inferred_idle`：有额外输出并已安静，但没识别到提示符——通常是 `Read-Host`、`ssh`、`sudo`、`git` 之类在等输入，请读屏幕后决定下一步；
+- `busy`：前台程序仍在跑（`inspectActivity()` 报 busy），但屏幕暂时安静，例如等待浏览器授权的 `git push`；
+- `no_output`：发出输入后宽限期内没有任何可见输出或回显（如关闭回显的密码提示）；
+- `timeout`：到达 `timeoutMs` 仍未稳定；可用 `wt_wait(id, until='prompt')` 继续等或用 `wt_read` 查看；
+- `session_exit`：终端进程已经退出。
+
+等待判定结合“提示符识别 + 是否只有命令回显 + 屏幕指纹变化 + 输出安静 + `inspectActivity()` 的 busy/idle/unknown”，不再用固定 1.2 秒判断“安静”。提示符识别支持 PowerShell / cmd / Git Bash / WSL 的默认提示符及常见符号型主题（`❯ ➜ λ » $ # % >`）；不认识的自定义提示符会退回安静推断，`until='prompt'` 可能超时（见已知限制）。
 
 ## 控制权（插件自己实现）
 
@@ -115,6 +131,12 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **冷启动修复**：`wt.exe -w -1 new-tab ...` 在没有任何 WT 窗口时会偶发丢掉命令参数只开出默认 cmd 窗口；改为不带 `-w -1` 的 `wt.exe new-tab ...` 后，冷启动直接由 Host 打开并接入成功。
 - DSH 侧栏：`sidebar.right.pane.tab`（key `dsh-windows-terminal`）与 `conversation.session.header.utilities`（id `dsh-windows-terminal-open`）在运行中的 Web 页面里均为 active；DSH 窗口截图经 CUA 失败（NATIVE_OPERATION 0x80070057），面板视觉呈现由用户侧确认。
 - **输入 `typed` 区分 + `ESC[6n` 由 Host 自应答（修复“首次点击进入终端被强制自动接管”）**：PowerShell 7（PSReadLine）会反复向终端发 `ESC[6n` 光标位置查询；旧版把这串查询原样转给 Windows Terminal，终端回包经 ConPTY 中转后变成 `ESC ESC[25^` 之类畸形输入，客户端既把它当用户按键（瞬间切成 `control=user`），又扰乱了 PSReadLine。现在 Host 在输出泵里拦截 `ESC[6n`，不转发给 Windows Terminal，而是根据无头 xterm 屏幕的光标位置直接向 PTY 回 `ESC[row;colR`；客户端转发输入仍带 `typed`：真实键盘/粘贴为 `true`，只有方向键/Home/End/Insert/Delete/PageUp/PageDown/F5–F12/bracketed paste 等形似用户按键的 CSI 才算 `typed`，终端应答（光标报告、设备属性、模式报告、焦点 in/out、鼠标、窗口尺寸、OSC/DCS/APC 等）为 `false`，Host 仅在 `typed !== false` 时切换接管。验证：真实 Windows Terminal 中 attach 后 `control=agent`，`wt_send` 正常执行并返回屏幕且仍为 `agent`；协议层 attach → `typed:false` 仍为 `agent` → `typed:true` 变为 `user` → `handBack` 恢复 `agent`。
+- **P0 可靠性与等待优化（2027-01-02，v0.4.0）**：
+  - `npm test` 27 个 `node:test` 用例全部通过：`ESC[6n` 在每个可能拆分点、逐字节与随机分块下都能拼回；输入分类覆盖 Shift+Tab、修饰键 F1–F4、Ctrl+Delete 与各类终端应答；等待状态机覆盖 prompt / inferred_idle / busy / no_output / timeout / session_exit。
+  - 输出泵改为跨 PTY 数据块拦截 `ESC[6n`；纯光标查询不再算“屏幕活动”，是否出现新输出改用屏幕内容+光标指纹判断。
+  - 真机：`wt_open` 返回 `ready: prompt`；`wt_send "Start-Sleep -Seconds 2; Write-Output 'p0-done'"` 一次调用返回 `wait=prompt` 并包含 `p0-done`；`Read-Host -AsSecureString` 的提示行返回 `wait=inferred_idle`（控制权仍为 `agent`，随后发送 Ctrl+C 回到 `wait=prompt`）；`wt_send(..., timeoutMs=1200)` 对 `Start-Sleep -Seconds 4` 返回 `wait=timeout`，再 `wt_wait(until='prompt', timeoutMs=10000)` 返回 `wait=prompt` 并包含 `p0-wait-done`。
+  - 真机四种 shell：PowerShell 7（`ready: prompt`，延迟 2 秒输出一次拿全）、Git Bash（`sleep 1; echo p0-gb-done` → `wait=prompt`）、cmd（`ping -n 3 ... & echo p0-cmd-done` → `wait=prompt`）、WSL Ubuntu-24.04（`sleep 1; echo p0-wsl-done` → `wait=prompt`）。
+  - 用 `dsh-term open` 真实附加 Windows Terminal 窗口后等待 4 秒并再次 `wt_send`：`control` 保持 `agent`，没有因 PSReadLine 查询而误接管。
 
 ## 跨机器使用 / 安装条件
 
@@ -135,10 +157,11 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - DeepSeek Harness 与 Windows Terminal 是其各自所有者的产品，本插件为非官方社区插件，与 DeepSeek / Microsoft 无隶属关系。
 - 开源前请自行确认：你所在地区/平台对 DSH 插件分发的条款，以及是否需要保留上述第三方声明。
 
-## 已知限制（v0.3 原型）
+## 已知限制（v0.4）
 
 - **进程内持久**：终端存活于 DSH Host 进程内（跨工具调用、跨页面刷新）；DSH Host 重启后不保留（与内置持久终端同级语义）。
-- **只读屏幕来自无头 xterm**：`wt_read` 读的是渲染后的屏幕文本；`wt_send` 的“安静”是输出静音推断，不是 shell 提示符精确判定；启动等待与 `F2` 的确认判断依赖 `inspectActivity()`，PowerShell 下常返回未知，因此交还通常需要再按一次 `F2` 确认。
+- **等待依赖提示符识别与启发式**：`wt_read` 读的是渲染后的屏幕文本；`wt_send` 通过提示符识别、命令回显/额外输出区分、屏幕静默和 `inspectActivity()` 综合判断。Windows 上 `inspectActivity()` 只有“存在子进程”时能可靠返回 `busy`，空闲多为 `unknown`；自定义提示符（不匹配默认 PowerShell/cmd/`$` `#` `%` `❯` 等符号）可能识别不到，此时“只有命令回显”的命令会等到 `timeout`，`wt_wait(until='prompt')` 也会超时，请改用 `wt_read` 或显式 `timeoutMs`。`F2` 交还的确认判断同样受此影响，常需再按一次 `F2`。
+- **启动就绪是尽力而为**：`wt_open` 的 `ready: prompt` 表示识别到提示符；`ready: quiet` 只表示屏幕已安静（可能是 WSL 的警告横幅），`ready: timeout` 表示 8 秒内既未识别提示符也没等到安静；此时可直接 `wt_read` / `wt_wait(until='prompt')` 再继续。
 - **WT fragment 需要重启 Windows Terminal**：旧 WindowsTerminal 进程（含后台保活进程）在安装 fragment 之前已启动时不会识别新 profile，需完全退出/结束所有 WT 进程后再开。
 - **WSL 冷启动较慢**：`wt_open` 等待启动最多 8 秒；遇到 WSL 首次启动或警告输出时可能较早返回，随后 `wt_read` 才能看到提示符。`wsl:docker-desktop` 也会被列出，但其内可能没有可用的交互 shell。
 - **UI 的 HTTP 接口走浏览器的登录态**：`/api/wt-term/*` 与其他 DSH Web 路由一样要求会话认证，未带凭据的 curl 返回 401；面板经同源 fetch 调用。
@@ -147,3 +170,11 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **依赖 DSH 0.4.0-rc.2 核心接口**：`ctx.subprocess.spawnTerminal` 与 `ctx.tools.register` 的原始工具定义格式；升级后可能需要适配。
 - **本机信任模型**：端点只绑 `127.0.0.1`，令牌文件在用户目录；同用户进程可读即等同可控制终端。
 - CLI 需要 Node 18+，`attach`/`new` 需在交互式 TTY（Windows Terminal / ConPTY）中运行。
+
+## 开发与测试
+
+```bat
+npm test
+```
+
+测试用 Node 内置 `node:test`（Node 18+），不需要 Windows Terminal，也不启动 PTY；覆盖 `lib/cpr.mjs`、`lib/input.mjs`、`lib/wait.mjs` 的纯逻辑。`index.js` 与 `bin/dsh-term.mjs` 只做薄封装，真机行为（提示符识别、`inspectActivity()`、WT 回包、Windows Terminal attach）按上文“已验证”清单人工冒烟。
