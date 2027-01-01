@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.5.1 — 2027-01-02
+
+### 修复
+
+- `wt_list` 的 `owner` 列误显示为 `-`：工具直接遍历原始 term，读取了不存在的 `t.owner`；改为从 `t.ownerId` 现算 `ownerShort()`。修复后父会话 `wt_list` 正确显示 `owner=444d047d`。
+- 终端 PID 拿不到：DSH 0.4.0-rc.2 的 `spawnTerminal()` 句柄实测 `pid=0`，`inspectForeground()` 也返回 `processGroupId=0`，因此之前侧栏与 `wt_list` 显示 `pid null/unknown`。现在按顺序解析：`handle.pid` → `inspectForeground()` → Windows 进程表（查本 Host 进程下新出现且名称匹配所启动 shell 的子进程，已认领的 PID 不重复使用）。真机 `wt_open` 返回 `pid: 6072`，`wt_list` 显示 `pid=6072`，shell 内 `$PID=6072`，系统进程表中 6072 为 Host（17496）的子进程 `pwsh.exe`；终端退出/关闭时释放认领。
+
+### 验证
+
+- 两个独立子代理会话真机复测跨会话权限（`iso-probe-3`：openrouter 路由；`iso-probe-4`：deepseek-account 路由）：对父终端 `wt_send("echo CHILD-HIJACK")` / `wt_signal(SIGINT)` / `wt_close` 全部被拒（报错 `belongs to another Agent session (owner=444d047d)`）；`wt_read` / `wt_wait` 成功，屏幕未出现 `CHILD-HIJACK`；子代理自己 `wt_open` 的终端 `wt_send` 成功并可 `wt_close`。复测同时暴露了上面的 `wt_list` owner 显示 bug。
+
 ## 0.5.0 — 2027-01-02
 
 P1：多 Agent 隔离与诊断护栏。

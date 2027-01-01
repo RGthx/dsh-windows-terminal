@@ -157,7 +157,9 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
   - 真机：`wt_open` 创建 `wt-p1-own` 后 `dsh-term list` 显示 `owner=444d047d`（去掉 `session-` 前缀后有区分度）；同一 Agent 会话 `wt_send` → `wait=prompt`，`wt_close` 成功。
   - 真机：经桥接 `create` 创建用户终端（`origin=user`、`owner=null`），当前 Agent 调 `wt_send` 被拒（`owned by the user; Agents can only wt_read/wt_wait/wt_list it`）、`wt_close` 被拒并提示用侧栏或 `dsh-term close`、`wt_read` 正常返回屏幕；`dsh-term close` 成功关闭该用户终端。
   - 真机：`dsh-term doctor` 输出 Node v22.11.0、win32 x64、端点文件 `~/.dsh/dsh-windows-terminal/endpoint.json`（原子写入）、终端桥已连接（v2）、Host pid/node/终端数/诊断事件、WT 配置已注册，退出码 0。
-  - 说明：跨 Agent 会话（另一个子会话写本会话终端）的真机复测因上游子模型配额 429 未能启动，写入拒绝由 `test/ownership.test.mjs` 与真实 `exec.agent.id` 归属记录共同覆盖。
+  - **真机跨会话验证（两个独立子代理会话 `iso-probe-3` / `iso-probe-4`）**：子代理 `wt_list` 可见父终端；对父终端 `wt_send("echo CHILD-HIJACK")`、`wt_signal(SIGINT)`、`wt_close` 全部被拒（报错含 `belongs to another Agent session (owner=444d047d)`）；`wt_read` / `wt_wait` 成功且屏幕没有出现 `CHILD-HIJACK`；子代理自己 `wt_open` 的终端可 `wt_send`（`wait=prompt`）并 `wt_close`。两个不同路由的子代理结果一致。
+  - 子代理复测暴露出 `wt_list` 的 owner 列显示为 `-`（工具误读原始 term 的 `t.owner` 而不是 `ownerId`），已在 0.5.1 修复。
+  - **0.5.1 PID 修复**：DSH 0.4.0-rc.2 的 `spawnTerminal()` 句柄实测 `pid=0`、`inspectForeground()` 也返回 `processGroupId=0`。现在依次尝试 `handle.pid` → `inspectForeground()` → Windows 进程表（本 Host 下新出现、名称匹配所启动 shell 的子进程，带 PID 认领避免重复）。真机验证：`wt_open` 返回 `pid: 6072`，`wt_list` 显示 `owner=444d047d pid=6072`，shell 内 `$PID` 输出 `6072`，系统进程表 6072 是 Host（17496）下的 `pwsh.exe`，终端持续存活且 `wt_send` 正常；侧栏显示的 pid 来自同一 `describe` 数据。
 
 ## 跨机器使用 / 安装条件
 
@@ -188,6 +190,7 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **UI 的 HTTP 接口走浏览器的登录态**：`/api/wt-term/*` 与其他 DSH Web 路由一样要求会话认证，未带凭据的 curl 返回 401；面板经同源 fetch 调用。
 - **只自应答光标位置查询**：Host 仅拦截并应答 `ESC[6n`（已解决 PSReadLine 的查询循环）；其它终端查询（设备属性、窗口尺寸、DEC 模式报告等）仍不模拟，普通 shell/REPL/ssh/分页器可用，个别全屏 TUI 可能异常。
 - **多 Agent 隔离边界**：终端表仍是全局的（`wt_list`/`wt_read`/`wt_wait` 对所有 Agent 可见）；隔离的是写入/信号/关闭权限。没有跨 Agent 共享写入开关；旧终端或无身份调用方为兼容仍可写。用户终端对所有 Agent 只读。
+- **PID 解析兜底依赖 Windows 进程表**：`handle.pid` 为 0 时用本机 Windows PowerShell + CIM 查本 Host 的子进程（每次 `wt_open` 多几百毫秒）；若拿不到（非 Windows、CIM 失败或找不到匹配候选）则 pid 仍为 `unknown`/`null`。进程表查询按 `ParentProcessId=本 Host` 过滤并排除已认领的 PID。
 - **桥接端点仍是本机信任模型**：`endpoint.json` 含随机令牌，本机同用户进程可读即可控制终端；`close`/`create` 等桥接操作不需要 DSH 登录态（由本机令牌保护）。慢客户端（发送积压超过 4MB）会被断开，重新运行 `dsh-term attach` 可获取快照。
 - **依赖 DSH 0.4.0-rc.2 核心接口**：`ctx.subprocess.spawnTerminal` 与 `ctx.tools.register` 的原始工具定义格式；升级后可能需要适配。
 - **本机信任模型**：端点只绑 `127.0.0.1`，令牌文件在用户目录；同用户进程可读即等同可控制终端。

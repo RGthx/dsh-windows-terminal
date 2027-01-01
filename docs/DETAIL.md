@@ -8,6 +8,7 @@
 - Agent 用 `wt_send` 写入命令并拿回屏幕尾部与 `wait` 结果（`prompt` 已完成 / `inferred_idle` 可能在等输入 / `busy` 前台仍在跑 / `no_output` / `timeout`）；用 `wt_wait` 只读等待（`until='settled'` 或 `'prompt'` 用于长命令）；用 `wt_read` 随时只读查看。
 - Host 输出泵跨 PTY 数据块拦截并自应答 `ESC[6n` 光标查询；输入帧带 `typed` 标志，只有真实按键/粘贴才触发用户接管。
 - 多 Agent 隔离：`wt_open` 记录调用方 `exec.agent.id` 为 `ownerId`；同会话可写/发信号/关闭自己的终端，其它 Agent 会话和用户终端对该 Agent 只读（可用 `wt_read`/`wt_wait`/`wt_list`）。用户可在侧栏或 `dsh-term close` 关闭任意终端。
+- `wt_list` / 侧栏 / CLI 显示归属前缀（去掉 `session-` 后前 8 位）与真实 PID：`handle.pid` 无效时用 `inspectForeground()`，再退回 Windows 进程表查找本 Host 下新出现的匹配 shell 子进程。
 
 ## 在 Windows Terminal 里
 

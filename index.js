@@ -166,8 +166,42 @@ export function apply(ctx) {
   const token = crypto.randomBytes(24).toString('hex')
   const sockets = new Set()
   const terminals = new Map()
+  const claimedPids = new Set()
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  /**
+   * 兜底获取终端 shell 的 PID：实测 DSH 0.4.0-rc.2 的 spawnTerminal 句柄可能返回 pid=0
+   * （inspectForeground 也随之无效），但真正的 shell 是本 Host 进程的直接子进程。
+   * 用系统进程表查本进程下新出现且未被认领的 shell 子进程（按创建时间从新到旧）。
+   */
+  const discoverChildPid = async (shellPath, timeoutMs = 2500) => {
+    if (process.platform !== 'win32') return null
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+    const bundled = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const powershellExe = fs.existsSync(bundled) ? bundled : 'powershell.exe'
+    const wanted = path.basename(shellPath).toLowerCase()
+    const deadline = Date.now() + timeoutMs
+    const script = "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"ParentProcessId=" + process.pid + "\" | Where-Object { $_.Name -match '^(pwsh|powershell|cmd|bash|sh|wsl)\\.exe$' } | Sort-Object CreationDate -Descending | ForEach-Object { \"$($_.ProcessId)`t$($_.Name)\" }"
+    for (;;) {
+      const children = await new Promise((resolve) => {
+        execFile(powershellExe, ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 5000, windowsHide: true }, (error, stdout) => {
+          if (error) { resolve([]); return }
+          const rows = String(stdout ?? '').split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0).map((line) => {
+            const [pidText, name] = line.split(/\t/)
+            return { pid: Number(pidText), name: String(name ?? '').toLowerCase() }
+          }).filter((entry) => Number.isInteger(entry.pid) && entry.pid > 0)
+          resolve(rows)
+        })
+      })
+      const free = children.filter((entry) => !claimedPids.has(entry.pid))
+      const exact = free.filter((entry) => entry.name === wanted)
+      const pool = exact.length > 0 ? exact : free
+      if (pool.length > 0) return pool[0].pid
+      if (Date.now() >= deadline) return null
+      await sleep(200)
+    }
+  }
 
   const describe = (term) => ({
     id: term.id,
@@ -335,6 +369,37 @@ export function apply(ctx) {
       shellActivity: true,
       graceMs: 3000,
     })
+    // handle.pid 是首选；某些传输/包装层不转发这个只读属性（实测为 undefined/0）时，
+    // 退回 inspectForeground() 的进程组号——Windows 上 DSH 把它实现为 shell 的 PID。
+    let pid = Number.isFinite(handle.pid) && handle.pid > 0 ? handle.pid : null
+    let pidSource = pid === null ? null : 'handle.pid'
+    let foregroundProbe
+    if (pid === null && typeof handle.inspectForeground === 'function') {
+      try {
+        foregroundProbe = await handle.inspectForeground()
+        const groupId = foregroundProbe?.processGroupId
+        if (Number.isFinite(groupId) && groupId > 0) {
+          pid = groupId
+          pidSource = 'inspectForeground'
+        }
+      } catch (error) {
+        diag('pid-probe-failed', error)
+      }
+    }
+    if (pid === null) {
+      const discovered = await discoverChildPid(shell.path)
+      if (discovered !== null) {
+        pid = discovered
+        pidSource = 'process-tree'
+      }
+    }
+    if (pid !== null) claimedPids.add(pid)
+    if (pid === null) {
+      const protoKeys = Object.getPrototypeOf(handle) ? Object.getOwnPropertyNames(Object.getPrototypeOf(handle)) : []
+      diag('terminal-pid-unavailable', `handle.pid=${String(handle.pid)} ownKeys=${Object.keys(handle).join('|')} protoKeys=${protoKeys.join('|')} foreground=${JSON.stringify(foregroundProbe ?? null)}`)
+    } else {
+      diag('terminal-opened', `${id.slice(0, 8)} pid=${pid} source=${pidSource}`)
+    }
     const screen = new Terminal({ cols: size.cols, rows: size.rows, scrollback: SCROLLBACK, allowProposedApi: true })
     const serializer = new SerializeAddon()
     screen.loadAddon(serializer)
@@ -353,7 +418,7 @@ export function apply(ctx) {
       control: origin === 'agent' ? 'agent' : 'user',
       state: 'running',
       exitCode: null,
-      pid: Number.isFinite(handle.pid) && handle.pid > 0 ? handle.pid : null,
+      pid,
       handle,
       screen,
       serializer,
@@ -403,6 +468,7 @@ export function apply(ctx) {
       if (term.state !== 'running') return
       term.state = 'exited'
       term.exitCode = outcome.exitCode
+      if (term.pid !== null) claimedPids.delete(term.pid)
       diag('terminal-exit', `${term.id.slice(0, 8)} code=${outcome.exitCode}`)
       broadcastState(term)
     }, (error) => {
@@ -499,6 +565,7 @@ export function apply(ctx) {
     if (term.closing) return
     term.closing = true
     terminals.delete(term.id)
+    if (term.pid !== null) claimedPids.delete(term.pid)
     closeFollowers(term)
     try { await term.handle.terminate() } catch {}
     term.state = 'exited'
@@ -868,7 +935,8 @@ export function apply(ctx) {
       requireAgent(exec)
       const all = [...terminals.values()]
       if (all.length === 0) return { text: 'no terminals' }
-      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} owner=${(t.owner ?? '-').padEnd(8)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
+      // 注意：这里遍历的是原始 term（字段为 ownerId），不是 describe() 的结果；owner 要现算，否则会显示成 '-'。
+      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} owner=${(ownerShort(t.ownerId) ?? '-').padEnd(8)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
       return { text }
     },
   })
