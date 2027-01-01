@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-windows-terminal
+      name: dsh-windows-terminal
+      config: {}

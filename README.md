@@ -1,0 +1,149 @@
+# dsh-windows-terminal — 独立持久终端（Windows Terminal 前端）
+
+一个**不依赖内置持久终端插件、也不使用它的终端控制器**的独立插件：插件自己持有 PTY 与屏幕，自己向 Agent 提供终端工具，用 Windows Terminal 作为显示与输入前端，自己实现“打字即接管、交还后 Agent 继续”。
+
+![Windows Terminal TUI 客户端（底部状态栏 + F2/F3/F5/F1）](docs/screenshot.png)
+
+- 不调用、不注册、不读取 `terminal_*` / `user_terminal_*` 那套内置持久终端；
+- 不复用 `terminalController` / `typertGateway` 的会话、快照或控制权；
+- 只使用 DSH 核心能力：`ctx.subprocess.spawnTerminal`（启动 ConPTY 进程）、`ctx.tools.register`（注册工具）、`ctx.workingDirectory`（默认目录）、`ctx.webServer`（给侧栏面板提供同源 `/api/wt-term/*` 接口）。
+
+## 组成
+
+| 文件 | 作用 |
+| --- | --- |
+| `index.js` | DSH Host 插件：`ctx.subprocess.spawnTerminal` 起 PTY；`@xterm/headless` + `@xterm/addon-serialize` 维护可读屏幕与快照；注册 `wt_*` 工具；自己实现控制权；在 `127.0.0.1` 开临时端口 + 随机令牌（写到 `~/.dsh/dsh-windows-terminal/endpoint.json`）供 Windows Terminal 客户端接入 |
+| `client.js` | DSH Web/Desktop 客户端：右侧栏新增「Windows 终端」页（实时列出终端、状态、控制者，提供打开 / 新建 / 关闭操作和 shell 选择），会话标题栏加一个「Windows 终端」入口按钮，可一键注册/移除 Windows Terminal 配置 |
+| `bin/dsh-term.mjs` / `bin/dsh-term.cmd` | Windows Terminal 侧客户端（Node 18+，零额外依赖）：alt-screen 渲染快照与实时输出、原始模式转发按键 |
+| Windows Terminal fragment | 由 `dsh-term wt-profile install` 或侧栏按钮写入 `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\dsh-windows-terminal\dsh-windows-terminal.json`：新标签菜单出现「DSH 终端」配置 |
+
+运行时依赖 `@xterm/headless`、`@xterm/addon-serialize`（已在本目录 `node_modules` 安装）。
+
+## Agent 工具（插件自己注册）
+
+| 工具 | 作用 |
+| --- | --- |
+| `wt_shells()` | 列出本机可用 shell：PowerShell 7（`pwsh`）、Windows PowerShell（`powershell`）、cmd、Git Bash、WSL 发行版（`wsl:<发行版>`） |
+| `wt_open(title?, cwd?, cols?, rows?, shell?)` | 新建一个 Agent 终端（`origin=agent`、`control=agent`），`shell` 取 `wt_shells` 的 id，省略则优先 PowerShell 7；返回终端 id 与初始屏幕 |
+| `wt_send(id, text, submit?, lines?)` | 向终端写入（默认回车），等输出安静后返回屏幕尾部；`control=user` 时**拒绝** |
+| `wt_read(id, lines?, offset?)` | 只读查看渲染屏幕（含回滚），任何控制状态下都可用 |
+| `wt_list()` | 列出本插件持有的全部终端：id、状态、控制者、来源、尺寸、标题、pid、cwd |
+| `wt_signal(id, signal)` | 向前台进程组发 SIGINT/SIGTERM/SIGTSTP/SIGHUP；`control=user` 时拒绝 |
+| `wt_close(id)` | 关闭终端并终止其进程范围，断开已接入的 Windows Terminal 客户端 |
+
+## 控制权（插件自己实现）
+
+- **Agent 终端**：`wt_open` 后 `control=agent`。你在 Windows Terminal 里**任何一次键入**都会立刻把 `control` 变成 `user`（标题与底部状态栏变为“你已接管 · F2 交还Agent”）；此时 Agent 的 `wt_send`/`wt_signal` 被拒绝，`wt_read` 仍可用。
+- **交还**：在 Windows Terminal 按 **F2**。如果终端空闲（shell 在提示符）立即变回 `control=agent`；如果前台有程序在跑或无法判断，底部状态栏提示“交还确认…再按 F2 确认交还”，再按一次 F2 生效。
+- **用户终端**：`dsh-term new` 创建的是 `origin=user`、`control=user` 的终端，Agent 只能 `wt_read`/`wt_list`，不能发送（标题显示“用户终端”）。
+- 多个 Windows Terminal 客户端可以同时接入同一个终端；任何一个里的打字都会接管。分离（F3）或关闭客户端不会杀死终端，重新 `attach` 后立即看到当前屏幕。
+
+## 使用
+
+在 Windows Terminal 里（本包目录下）：
+
+```bat
+:: 让插件新建一个用户终端并接入
+bin\dsh-term.cmd new
+
+:: 列出插件持有的终端
+bin\dsh-term.cmd list
+
+:: 接入 Agent 用 wt_open 打开的终端（id 前缀）
+bin\dsh-term.cmd attach <ID前缀>
+
+:: 只读查看屏幕（不影响控制权）
+bin\dsh-term.cmd read <ID前缀> 40
+
+:: 新建终端时指定 shell
+bin\dsh-term.cmd new --shell git-bash
+:: 或者：--shell pwsh / powershell / cmd / wsl:Ubuntu-24.04
+
+:: 注册 / 移除 Windows Terminal「DSH 终端」配置
+bin\dsh-term.cmd wt-profile install
+```
+
+### DSH 侧栏面板
+
+- 右侧栏的新标签页选择器（+ 按钮）里会出现 **Windows 终端** 卡片；会话标题栏右侧工具区也有「Windows 终端」按钮，一键打开该面板。
+- 面板每秒轮询 `/api/wt-term/list`，显示每个终端的标题、状态（运行中/已退出）、控制者（Agent 控制中 / 你已接管）、来源、shell、尺寸、短 id、pid、cwd。
+- 每个终端有 **打开 Windows Terminal**（等同 `dsh-term open`，由 Host 启动 WT 新标签并接入；不带 `-w -1` 以避开 WT 冷启动丢参数的问题）与 **关闭**（两次点击确认，等同 `wt_close`）。
+- 顶部 **新建终端** 旁的 shell 下拉来自 `/api/wt-term/shells`（默认 PowerShell 7）；点新建会创建用户终端并在 Windows Terminal 打开。
+- 面板底部可一键 **注册/移除 WT 配置**。注册后需**完全退出并重开 Windows Terminal**（或结束旧的 WindowsTerminal 进程），新标签下拉菜单里才会出现「DSH 终端」配置；选中后列出插件终端供选择接入（仅一个时直接接入）。
+
+### Windows Terminal 配置（fragment）
+
+```bat
+bin\dsh-term.cmd wt-profile install     :: 写入 fragment
+bin\dsh-term.cmd wt-profile status      :: 查看是否注册
+bin\dsh-term.cmd wt-profile remove      :: 移除
+wt.exe -p "DSH 终端"                     :: 直接以该配置开窗口（冷启动也能用）
+```
+
+配置内容：profile 名「DSH 终端」，`commandline` 为 `"<node.exe>" "<本包>\bin\dsh-term.mjs" attach`，`startingDirectory` 为用户主目录。
+
+`attach` 是 TUI 风格：**屏幕最底一行常驻状态栏**，始终显示当前控制状态和可用功能键，不需要记组合键：
+
+| 按键 | 作用 |
+| --- | --- |
+| F1 | 显示/隐藏按键帮助 |
+| F2 | 交还给 Agent（状态栏提示“交还确认”时，再按一次 F2 确认） |
+| F3 | 分离（不改动终端进程；可随时重新 attach） |
+| F5 | 重新接入并重绘 |
+
+直接打字即接管；其它按键与输入（包括 Ctrl 组合键、方向键、Tab）原样发给终端。标题栏同步显示状态。状态栏文本：`Agent 控制中 · 直接输入即可接管 | F3 分离 | F5 重绘 | F1 帮助` / `你已接管 · F2 交还Agent | F3 分离 | F5 重绘 | F1 帮助` / `交还确认：…再按 F2 确认交还` / `用户终端 · 直接打字操作`。
+
+也可以让 Windows Terminal 直接开一个接入插件终端的标签：
+
+```bat
+wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs" attach <ID前缀>
+```
+
+## 已验证（2027-01-02，Windows 11 / DSH 0.4.0-rc.2 / Windows Terminal）
+
+- `wt_open(title=wt-v2c)` 通过 `ctx.subprocess.spawnTerminal` 起了自己的 PowerShell，`wt_send "echo check-1df0"` 成功并返回屏幕；`wt_read` 读到结果。
+- 用 `dsh-term attach` 在真实 Windows Terminal 里接入：看到同一个屏幕，标题“Agent 控制中”。
+- 在 Windows Terminal 敲 `echo from-wt-v2`：命令在同一个 PowerShell 执行；标题/底部状态栏立即变成“你已接管 · F2 交还Agent”；`wt_send` 被拒绝（`The user has taken over this terminal…`）；`wt_read` 正常读到新输出（`control=user`）。
+- 在 Windows Terminal 按 `F2`：标题提示“按 F2 确认交还”，底部状态栏提示“交还确认：前台有程序在运行或无法判断，再按 F2 确认交还”；再按 `F2` 后回到“Agent 控制中”。
+- `wt_send "echo agent-back-v2"` 再次成功，输出实时出现在 Windows Terminal。
+- TUI 客户端：底部状态栏常驻；`F1` 切换帮助、`F2` 交还/确认、`F3` 分离（窗口关闭、终端继续运行）、`F5` 重绘均已在真实 Windows Terminal 验证（`F2` 能正确识别 Windows ConPTY 的 `ESC [ [ B` 与 xterm 的 `ESC O Q`、`ESC [ 12~`）。
+- 整个验证过程没有调用内置持久终端工具，也没有经过 `terminalController`。
+- **PowerShell 7**：`wt_shells` 通过 `cmd /c where pwsh` 绕过 WindowsApps 别名在受限令牌下 `stat` 报 EACCES 的问题；`wt_open` 默认选 PowerShell 7，`wt_send "$PSVersionTable.PSVersion.ToString()"` 返回 `7.7.1`。
+- **Git Bash**：`wt_open(shell='git-bash')` 正常启动，`echo gitbash-ok; uname -s` 返回 `MINGW64_NT-10.0-22631`。
+- **WSL**：`wt_open(shell='wsl:Ubuntu-24.04')` 正常启动，cwd 自动映射到 `/mnt/c/...`，`echo wsl-ok; uname -s; whoami` 输出 `Linux` / `rgthx`。
+- **Windows Terminal 配置**：`wt-profile install` 写入 fragment 后，完全退出旧 Windows Terminal 进程并重新以 `wt.exe -p "DSH 终端"` 启动，出现「选择要接入的 DSH 终端」列表（1 wt-pwsh / 2 wt-gitbash / 3 wt-wsl），输入 `1` 回车后成功接入并显示 TUI 状态栏。
+- **冷启动修复**：`wt.exe -w -1 new-tab ...` 在没有任何 WT 窗口时会偶发丢掉命令参数只开出默认 cmd 窗口；改为不带 `-w -1` 的 `wt.exe new-tab ...` 后，冷启动直接由 Host 打开并接入成功。
+- DSH 侧栏：`sidebar.right.pane.tab`（key `dsh-windows-terminal`）与 `conversation.session.header.utilities`（id `dsh-windows-terminal-open`）在运行中的 Web 页面里均为 active；DSH 窗口截图经 CUA 失败（NATIVE_OPERATION 0x80070057），面板视觉呈现由用户侧确认。
+- **输入 `typed` 区分（修复“首次点击进入终端被强制自动接管”）**：终端程序会发 `CSI 6n` 等查询，Windows Terminal 自动回 `ESC[1;1R` 之类应答；旧版把这些应答当用户输入，瞬间切成 `control=user`。现在客户端转发输入带 `typed`：真实键盘/粘贴为 `true`，终端协议应答（光标报告、设备属性、模式报告、焦点 in/out、鼠标、窗口尺寸、OSC/DCS/APC）为 `false`，Host 仅在 `typed !== false` 时切换接管。协议层验证：attach 后 `agent` → 发送 `typed:false` 应答仍为 `agent` → `typed:true` 变为 `user` → `handBack` 恢复 `agent`。
+
+## 跨机器使用 / 安装条件
+
+- **Windows 10/11**；**DeepSeek Harness Desktop 或 Web 0.4.0-rc.2**（开发与测试版本）。插件使用 DSH 的 `ctx.subprocess.spawnTerminal`、`ctx.tools.register`（原始 ToolDefinition 形式）、`ctx.webServer`，以及客户端 `sidebarRightTabs` / `slots` / `locale` API；其他 DSH 版本未测试，升级后可能需要适配。
+- **Node.js 18+**（开发用 22.11）；**Windows Terminal**（测试版本 1.25）。
+- 可选：PowerShell 7（`pwsh`）、Git Bash、WSL 发行版——装了就由 `wt_shells` 自动发现。
+- 安装步骤：
+  1. `git clone <仓库地址> && cd dsh-windows-terminal && npm install --omit=dev`
+  2. 在 DSH 里 **插件 → Add plugin** 选择该目录（或让 Agent 用 `plugin_manager install_bundle` 指向该目录绝对路径）。加载后右侧栏出现「Windows 终端」。
+  3. `bin\dsh-term.cmd wt-profile install` 注册 Windows Terminal 配置，然后**完全退出并重开** Windows Terminal。
+- **没有硬编码的用户路径**：fragment 注册时动态写入本机的 `node.exe` 与本包 CLI 路径；端点/令牌在本机 `~/.dsh/dsh-windows-terminal/endpoint.json`。每台机器独立运行，不联网、不依赖云服务。
+- 目前**仅支持 Windows**（Windows Terminal、ConPTY、WSL、fragment 均为 Windows 特性）；Linux/macOS 未适配。
+
+## 开源与许可
+
+- 本仓库代码为原创实现，采用 **MIT** 许可，见 [LICENSE](LICENSE)。
+- 运行时依赖 `@xterm/headless`、`@xterm/addon-serialize`（MIT，版权归其作者，经 npm 安装，不随仓库分发）。
+- DeepSeek Harness 与 Windows Terminal 是其各自所有者的产品，本插件为非官方社区插件，与 DeepSeek / Microsoft 无隶属关系。
+- 开源前请自行确认：你所在地区/平台对 DSH 插件分发的条款，以及是否需要保留上述第三方声明。
+
+## 已知限制（v0.3 原型）
+
+- **进程内持久**：终端存活于 DSH Host 进程内（跨工具调用、跨页面刷新）；DSH Host 重启后不保留（与内置持久终端同级语义）。
+- **只读屏幕来自无头 xterm**：`wt_read` 读的是渲染后的屏幕文本；`wt_send` 的“安静”是输出静音推断，不是 shell 提示符精确判定；启动等待与 `F2` 的确认判断依赖 `inspectActivity()`，PowerShell 下常返回未知，因此交还通常需要再按一次 `F2` 确认。
+- **WT fragment 需要重启 Windows Terminal**：旧 WindowsTerminal 进程（含后台保活进程）在安装 fragment 之前已启动时不会识别新 profile，需完全退出/结束所有 WT 进程后再开。
+- **WSL 冷启动较慢**：`wt_open` 等待启动最多 8 秒；遇到 WSL 首次启动或警告输出时可能较早返回，随后 `wt_read` 才能看到提示符。`wsl:docker-desktop` 也会被列出，但其内可能没有可用的交互 shell。
+- **UI 的 HTTP 接口走浏览器的登录态**：`/api/wt-term/*` 与其他 DSH Web 路由一样要求会话认证，未带凭据的 curl 返回 401；面板经同源 fetch 调用。
+- **不模拟终端应答**：Windows Terminal 客户端不回应终端协议查询（光标位置/设备属性等）；普通 shell/REPL/ssh/分页器可用，个别全屏 TUI 可能异常。
+- **共享注册表**：所有 Agent 会话共用本插件的终端表，不按 Agent 隔离；`wt_*` 工具对任意 id 生效。
+- **依赖 DSH 0.4.0-rc.2 核心接口**：`ctx.subprocess.spawnTerminal` 与 `ctx.tools.register` 的原始工具定义格式；升级后可能需要适配。
+- **本机信任模型**：端点只绑 `127.0.0.1`，令牌文件在用户目录；同用户进程可读即等同可控制终端。
+- CLI 需要 Node 18+，`attach`/`new` 需在交互式 TTY（Windows Terminal / ConPTY）中运行。

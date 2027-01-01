@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Windows Terminal bridge",
+    "description": "A standalone persistent-terminal plugin: own PTYs, screens and wt_* tools, with PowerShell 7, Windows PowerShell, cmd, Git Bash and WSL support. Windows Terminal attaches via the TUI client (status bar, F2 hand back, F3 detach); a sidebar panel lists terminals, opens them, closes them and can register a Windows Terminal profile."
+  }
+}
