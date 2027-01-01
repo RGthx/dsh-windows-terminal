@@ -836,13 +836,21 @@ export function apply(ctx) {
     } catch {}
   }
 
-  let webServer
-  try { webServer = ctx.get('webServer') } catch {}
-  if (webServer !== undefined && webServer !== null && typeof webServer.register === 'function') {
-    ctx.effect(() => webServer.register({
-      kind: 'prefix',
-      path: '/api/wt-term',
-      handler: async (req, res) => {
+  const httpState = { registered: false, error: null, source: null }
+  const registerHttp = (server, ownerCtx, source) => {
+    httpState.source = source
+    if (server === undefined || server === null || typeof server.register !== 'function') {
+      httpState.registered = false
+      httpState.error = 'webServer 服务不可用'
+      diag('http-routes-unavailable', `source=${source}`)
+      return
+    }
+    ownerCtx.effect(() => {
+      try {
+        const dispose = server.register({
+          kind: 'prefix',
+          path: '/api/wt-term',
+          handler: async (req, res) => {
         try {
           const url = new URL(req.url ?? '/', 'http://dsh.local')
           const pathname = url.pathname
@@ -915,8 +923,37 @@ export function apply(ctx) {
         } catch (error) {
           sendJson(res, 500, { ok: false, error: error instanceof Error ? error.message : String(error) })
         }
-      },
-    }), 'dsh-windows-terminal.http')
+          },
+        })
+        httpState.registered = true
+        httpState.error = null
+        diag('http-routes-registered', '/api/wt-term')
+        return () => {
+          try { if (typeof dispose === 'function') dispose() } catch {}
+          httpState.registered = false
+        }
+      } catch (error) {
+        httpState.registered = false
+        httpState.error = error instanceof Error ? error.message : String(error)
+        diag('http-routes-failed', error)
+        return () => {}
+      }
+    }, 'dsh-windows-terminal.http')
+  }
+  if (typeof ctx.inject === 'function') {
+    try {
+      // 插件加载可能早于 webServer 就绪；用 Cordis 注入等待服务出现后再挂路由。
+      ctx.inject(['webServer'], (scope) => {
+        const server = scope.webServer ?? (typeof scope.get === 'function' ? scope.get('webServer') : undefined)
+        registerHttp(server, scope, 'inject')
+      })
+    } catch (error) {
+      diag('http-inject-failed', error)
+    }
+  } else {
+    let webServer
+    try { webServer = ctx.get('webServer') } catch {}
+    registerHttp(webServer, ctx, 'get')
   }
 
   /* -------------------------------- 模型工具 -------------------------------- */
@@ -1299,6 +1336,7 @@ export function apply(ctx) {
                 uptimeSec: Math.round(process.uptime()),
                 terminalCount: terminals.size,
                 debugLogFile: debugLogFile || null,
+                http: { registered: httpState.registered, error: httpState.error, source: httpState.source },
                 diagnostics: diagnostics.slice(-50),
               },
             })

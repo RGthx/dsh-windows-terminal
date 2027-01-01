@@ -15,7 +15,7 @@ DeepSeek Harness 的独立持久终端插件：插件自己持有 PTY、维护�
 本包是纯 JavaScript，没有构建步骤；DSH 插件管理器支持 git 安装 spec，pnpm 会自动拉取仓库并安装运行时依赖（`@xterm/headless`、`@xterm/addon-serialize`）：
 
 ```
-plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.2"
+plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.3"
 ```
 
 也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效。

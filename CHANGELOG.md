@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.6.3 — 2027-01-02
+
+- 修复 DSH 重启后侧栏一直显示“插件后端尚未就绪”的根因：插件加载可能早于 `webServer` 服务就绪，旧代码只在 `apply` 时 `ctx.get('webServer')` 取一次，拿不到就永不注册 `/api/wt-term/*`（桥接不受影响，所以 `doctor` 仍正常）。改用 Cordis `ctx.inject(['webServer'], …)`，服务就绪后再注册路由；无 `inject` 时保留 `ctx.get` 兼容路径。
+- 桥接 `diagnostics` 新增 `http: { registered, error, source }`；`dsh-term doctor` 显示面板 HTTP 接口状态，未注册时 `FAIL` 且退出码 1。
+- 路由注册成功/失败/注入失败写入诊断事件（`http-routes-registered` / `http-routes-failed` / `http-routes-unavailable` / `http-inject-failed`）。
+
 ## 0.6.2 — 2027-01-02
 
 - 侧栏面板请求改为先校验 HTTP 状态再解析 JSON：DSH 重启瞬间后端未挂载时返回的纯文本 404 不再显示为 `Unexpected token 'o', "not found" is not valid JSON`，改为可读的“插件后端尚未就绪；面板会自动重试…”并持续轮询，后端恢复后自动补拉终端列表、shell 与 Windows Terminal 配置状态。

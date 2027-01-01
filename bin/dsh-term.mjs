@@ -280,6 +280,13 @@ async function doctorCommand() {
     if (m.op === 'diagnostics' && m.data) {
       const d = m.data
       console.log(`OK   Host: pid=${d.pid}，node=${d.node}，终端数=${d.terminalCount}，已运行 ${d.uptimeSec}s`)
+      if (d.http) {
+        if (d.http.registered) console.log(`OK   面板 HTTP 接口: 已注册 /api/wt-term（${d.http.source || 'unknown'}）`)
+        else {
+          ok = false
+          console.log(`FAIL 面板 HTTP 接口: 未注册${d.http.error ? '（' + d.http.error + '）' : ''}${d.http.source ? '（' + d.http.source + '）' : ''}`)
+        }
+      }
       if (d.debugLogFile) console.log(`     调试日志（DSH_WT_DEBUG 已开启）: ${d.debugLogFile}`)
       const entries = Array.isArray(d.diagnostics) ? d.diagnostics : []
       console.log(`     最近诊断事件（${entries.length}）:`)

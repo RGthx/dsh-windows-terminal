@@ -1,6 +1,6 @@
 {
   "name": "dsh-windows-terminal",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "license": "MIT",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "windows-terminal", "persistent-terminal", "wsl"],
