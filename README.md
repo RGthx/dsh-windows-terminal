@@ -10,6 +10,18 @@ DeepSeek Harness 的独立持久终端插件：插件自己持有 PTY、维护�
 
 ## 安装
 
+### 直接从 GitHub 安装（不需要本地 clone 或构建）
+
+本包是纯 JavaScript，没有构建步骤；DSH 插件管理器支持 git 安装 spec，pnpm 会自动拉取仓库并安装运行时依赖（`@xterm/headless`、`@xterm/addon-serialize`）：
+
+```
+plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.0"
+```
+
+也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效；再用 `bin\dsh-term.cmd wt-profile install`（或侧栏按钮）注册 Windows Terminal 配置。卸载/更新由 DSH 插件管理器完成，不需要保留或编译本地源码。
+
+### 从本地源码安装（开发时）
+
 1. `git clone https://github.com/RGthx/dsh-windows-terminal.git && cd dsh-windows-terminal && npm install --omit=dev`
 2. 在 DSH「插件 → Add plugin」选择该目录（或用 `plugin_manager install_bundle` 指向该目录绝对路径），刷新/重启 DSH 使客户端生效。
 3. `bin\dsh-term.cmd wt-profile install` 注册 Windows Terminal 配置，**完全退出并重开** Windows Terminal 后才能在新标签菜单看到「DSH 终端」。
