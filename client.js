@@ -12,6 +12,24 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useCallback, useRef } = React
 
+    /** 统一解析 HTTP 响应：区分“插件后端尚未挂载（纯文本 404）”与真实错误，避免把 not found 当 JSON 解析。 */
+    const readJson = async (response) => {
+      const text = await response.text()
+      let data = null
+      try { data = text ? JSON.parse(text) : null } catch {}
+      if (!response.ok) {
+        if (response.status === 404 && (!data || data.error === undefined)) {
+          const error = new Error('BACKEND_NOT_READY')
+          error.code = 'BACKEND_NOT_READY'
+          throw error
+        }
+        const detail = data && data.error !== undefined ? String(data.error) : (text.trim().slice(0, 160) || ('HTTP ' + response.status))
+        throw new Error(detail)
+      }
+      if (!data || typeof data !== 'object') throw new Error('响应不是合法 JSON（HTTP ' + response.status + '）')
+      return data
+    }
+
     const NS = 'dshWtTerm'
 
     const zh = {
@@ -26,6 +44,7 @@ window.__ModuleLoader__.load({
       empty: '还没有终端。点“新建终端”让插件创建一个，或在对话里让 Agent 调用 wt_open。',
       hint: '在 Windows Terminal 里直接打字即接管；F2 交还 Agent、F3 分离、F5 重绘。',
       loadErr: '读取终端列表失败：',
+      backendWait: '插件后端尚未就绪（DSH 可能仍在启动，或插件未启用）；面板会自动重试…',
       openErr: '打开 Windows Terminal 失败：',
       newErr: '新建终端失败：',
       closeErr: '关闭终端失败：',
@@ -46,6 +65,7 @@ window.__ModuleLoader__.load({
       wtProfileRemove: '移除 WT 配置',
       wtProfileOn: '已注册 Windows Terminal「DSH 终端」配置（重启 WT 后新标签菜单可见）',
       wtProfileOff: '未注册 Windows Terminal「DSH 终端」配置',
+      wtProfileChecking: '正在检查 Windows Terminal 配置…',
       wtProfileErr: '修改 Windows Terminal 配置失败：',
       wtProfileDoneOn: '已写入 Windows Terminal 配置',
       wtProfileDoneOff: '已移除 Windows Terminal 配置',
@@ -62,6 +82,7 @@ window.__ModuleLoader__.load({
       empty: 'No terminals yet. Click “New terminal”, or ask the Agent to call wt_open in the conversation.',
       hint: 'In Windows Terminal: just type to take over; F2 hands back to the Agent, F3 detaches, F5 redraws.',
       loadErr: 'Failed to load terminals: ',
+      backendWait: 'Plugin backend is not ready yet (DSH may still be starting, or the plugin is disabled). Retrying automatically…',
       openErr: 'Failed to open Windows Terminal: ',
       newErr: 'Failed to create terminal: ',
       closeErr: 'Failed to close terminal: ',
@@ -82,6 +103,7 @@ window.__ModuleLoader__.load({
       wtProfileRemove: 'Remove WT profile',
       wtProfileOn: 'Windows Terminal profile “DSH 终端” is registered (visible in the new-tab menu after restarting WT)',
       wtProfileOff: 'Windows Terminal profile “DSH 终端” is not registered',
+      wtProfileChecking: 'Checking the Windows Terminal profile…',
       wtProfileErr: 'Failed to update the Windows Terminal profile: ',
       wtProfileDoneOn: 'Windows Terminal profile written',
       wtProfileDoneOff: 'Windows Terminal profile removed',
@@ -129,6 +151,7 @@ window.__ModuleLoader__.load({
         const [terminals, setTerminals] = useState([])
         const [loaded, setLoaded] = useState(false)
         const [error, setError] = useState('')
+        const [waiting, setWaiting] = useState(false)
         const [notice, setNotice] = useState('')
         const [busy, setBusy] = useState('')
         const [confirmId, setConfirmId] = useState(null)
@@ -137,43 +160,57 @@ window.__ModuleLoader__.load({
         const [wtProfile, setWtProfile] = useState(null)
         const aliveRef = useRef(true)
         const timerRef = useRef(0)
+        const auxRef = useRef(false)
+
+        const refreshAux = useCallback(async () => {
+          try {
+            const [shellsData, profileData] = await Promise.all([
+              fetch('/api/wt-term/shells', { cache: 'no-store' }).then(readJson),
+              fetch('/api/wt-term/wt-profile', { cache: 'no-store' }).then(readJson),
+            ])
+            if (!aliveRef.current) return
+            if (shellsData && shellsData.ok && Array.isArray(shellsData.shells)) {
+              setShells(shellsData.shells)
+              setShellId((previous) => previous || (shellsData.shells[0] && shellsData.shells[0].id) || '')
+            }
+            if (profileData && profileData.ok) setWtProfile({ installed: profileData.installed === true, path: profileData.path || '' })
+            auxRef.current = true
+          } catch {
+            auxRef.current = false
+          }
+        }, [])
 
         const load = useCallback(async () => {
           try {
             const response = await fetch('/api/wt-term/list', { cache: 'no-store' })
-            const data = await response.json()
+            const data = await readJson(response)
             if (!aliveRef.current) return
             if (data && data.ok) {
               setTerminals(Array.isArray(data.terminals) ? data.terminals : [])
               setError('')
+              setWaiting(false)
+              if (!auxRef.current) void refreshAux()
             } else {
+              setWaiting(false)
               setError(t('loadErr') + String((data && data.error) || 'unknown'))
             }
           } catch (e) {
-            if (aliveRef.current) setError(t('loadErr') + String((e && e.message) || e))
+            if (!aliveRef.current) return
+            if (e && e.code === 'BACKEND_NOT_READY') {
+              setWaiting(true)
+              setError('')
+            } else {
+              setWaiting(false)
+              setError(t('loadErr') + String((e && e.message) || e))
+            }
           } finally {
             if (aliveRef.current) setLoaded(true)
           }
-        }, [])
+        }, [refreshAux])
 
         useEffect(() => {
           aliveRef.current = true
           load()
-          ;(async () => {
-            try {
-              const response = await fetch('/api/wt-term/shells', { cache: 'no-store' })
-              const data = await response.json()
-              if (aliveRef.current && data && data.ok && Array.isArray(data.shells)) {
-                setShells(data.shells)
-                setShellId((previous) => previous || (data.shells[0] && data.shells[0].id) || '')
-              }
-            } catch {}
-            try {
-              const response = await fetch('/api/wt-term/wt-profile', { cache: 'no-store' })
-              const data = await response.json()
-              if (aliveRef.current && data && data.ok) setWtProfile({ installed: data.installed === true, path: data.path || '' })
-            } catch {}
-          })()
           const id = setInterval(load, 1000)
           return () => {
             aliveRef.current = false
@@ -193,7 +230,16 @@ window.__ModuleLoader__.load({
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(body || {}),
           })
-          return await response.json()
+          return await readJson(response)
+        }
+        const reportActionError = (e, prefix) => {
+          if (e && e.code === 'BACKEND_NOT_READY') {
+            setWaiting(true)
+            setError('')
+          } else {
+            setWaiting(false)
+            setError(prefix + String((e && e.message) || e))
+          }
         }
         const doNew = async () => {
           if (busy) return
@@ -204,6 +250,7 @@ window.__ModuleLoader__.load({
               setError(t('newErr') + String((data && data.error) || ''))
             } else {
               setError('')
+              setWaiting(false)
               if (data.launched) setTemp(t('createdOpened'))
               else {
                 setTemp(t('createdOnly'))
@@ -212,7 +259,7 @@ window.__ModuleLoader__.load({
               await load()
             }
           } catch (e) {
-            setError(t('newErr') + String((e && e.message) || e))
+            reportActionError(e, t('newErr'))
           } finally {
             if (aliveRef.current) setBusy('')
           }
@@ -223,9 +270,9 @@ window.__ModuleLoader__.load({
           try {
             const data = await post('/api/wt-term/open', { id })
             if (!data || !data.ok) setError(t('openErr') + String((data && data.error) || ''))
-            else { setError(''); setTemp(t('opened')) }
+            else { setError(''); setWaiting(false); setTemp(t('opened')) }
           } catch (e) {
-            setError(t('openErr') + String((e && e.message) || e))
+            reportActionError(e, t('openErr'))
           } finally {
             if (aliveRef.current) setBusy('')
           }
@@ -236,9 +283,9 @@ window.__ModuleLoader__.load({
           try {
             const data = await post('/api/wt-term/close', { id })
             if (!data || !data.ok) setError(t('closeErr') + String((data && data.error) || ''))
-            else { setError(''); setTemp(t('closed')); setConfirmId(null); await load() }
+            else { setError(''); setWaiting(false); setTemp(t('closed')); setConfirmId(null); await load() }
           } catch (e) {
-            setError(t('closeErr') + String((e && e.message) || e))
+            reportActionError(e, t('closeErr'))
           } finally {
             if (aliveRef.current) setBusy('')
           }
@@ -251,11 +298,12 @@ window.__ModuleLoader__.load({
             if (!data || !data.ok) setError(t('wtProfileErr') + String((data && data.error) || ''))
             else {
               setError('')
+              setWaiting(false)
               setWtProfile({ installed: data.installed === true, path: data.path || '' })
               setTemp(data.installed ? t('wtProfileDoneOn') : t('wtProfileDoneOff'))
             }
           } catch (e) {
-            setError(t('wtProfileErr') + String((e && e.message) || e))
+            reportActionError(e, t('wtProfileErr'))
           } finally {
             if (aliveRef.current) setBusy('')
           }
@@ -270,7 +318,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wt-head', key: 'head' },
             h('div', { className: 'wt-head-title' },
               h('span', null, t('title')),
-              h('span', { className: 'wt-count' }, String(terminals.length)),
+              h('span', { className: 'wt-count' }, (waiting || (error !== '' && terminals.length === 0)) ? '—' : String(terminals.length)),
             ),
             h('div', { className: 'wt-head-actions' },
               h('button', { type: 'button', className: 'wt-btn', onClick: () => { load() }, disabled: busy !== '' }, t('refresh')),
@@ -286,16 +334,17 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wt-hint', key: 'hint' }, t('hint')),
         ]
         if (error) children.push(h('div', { className: 'wt-msg is-error', key: 'err' }, error))
+        if (waiting) children.push(h('div', { className: 'wt-msg', key: 'waiting' }, t('backendWait')))
         if (notice) children.push(h('div', { className: 'wt-msg', key: 'notice' }, notice))
         children.push(h('div', { className: 'wt-foot', key: 'wt-profile' },
-          h('span', null, wtProfile && wtProfile.installed ? t('wtProfileOn') : t('wtProfileOff')),
-          h('button', { type: 'button', className: 'wt-btn', onClick: doToggleWtProfile, disabled: busy !== '' },
+          h('span', null, wtProfile === null ? t('wtProfileChecking') : wtProfile.installed ? t('wtProfileOn') : t('wtProfileOff')),
+          h('button', { type: 'button', className: 'wt-btn', onClick: doToggleWtProfile, disabled: busy !== '' || wtProfile === null },
             wtProfile && wtProfile.installed ? t('wtProfileRemove') : t('wtProfileInstall')),
         ))
 
         const listChildren = []
         if (!loaded) listChildren.push(h('div', { className: 'wt-empty', key: 'loading' }, '…'))
-        else if (terminals.length === 0) listChildren.push(h('div', { className: 'wt-empty', key: 'empty' }, t('empty')))
+        else if (terminals.length === 0 && !error && !waiting) listChildren.push(h('div', { className: 'wt-empty', key: 'empty' }, t('empty')))
         for (const term of terminals) {
           const id = String(term.id)
           const running = term.state === 'running'

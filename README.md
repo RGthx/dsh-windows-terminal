@@ -15,7 +15,7 @@ DeepSeek Harness 的独立持久终端插件：插件自己持有 PTY、维护�
 本包是纯 JavaScript，没有构建步骤；DSH 插件管理器支持 git 安装 spec，pnpm 会自动拉取仓库并安装运行时依赖（`@xterm/headless`、`@xterm/addon-serialize`）：
 
 ```
-plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.1"
+plugin_manager install_bundle target "github:RGthx/dsh-windows-terminal#v0.6.2"
 ```
 
 也可以固定到完整 40 位提交（`#<commit>`）或使用 `#main`；tag / 分支适合手动安装，DSH 的自动更新资格要求完整提交。安装完成后插件已选中启用，刷新/重启 DSH 使客户端模块生效。
@@ -146,6 +146,7 @@ bin\dsh-term.cmd doctor
 ## 已知限制
 
 - **进程内持久**：终端存活于 DSH Host 进程内（跨工具调用、页面刷新、Windows Terminal 分离）；Host 重启后不保留。
+- **生命周期**：关闭或重启 DSH 时 Host 结束所有插件终端并关闭桥接，Windows Terminal 里的 `dsh-term` 客户端随连接断开退出；重启瞬间若侧栏先于插件后端就绪，会显示“插件后端尚未就绪”并自动重试，后端恢复后自动加载列表与 WT 配置状态，无需手动刷新。
 - **等待依赖提示符识别与启发式**：Windows 上 `inspectActivity()` 仅在存在子进程时可靠返回 `busy`，空闲多为 `unknown`；自定义提示符可能识别不到，导致“只有回显”的命令等到 `timeout`，`until='prompt'` 也可能超时，请用 `wt_read`、显式 `timeoutMs` 或 `until='settled'`。F2 交还确认也受此影响，常需再按一次。
 - **启动就绪是尽力而为**：`ready: quiet` 只说明屏幕已安静（可能是 WSL 警告横幅）；`ready: timeout` 表示 8 秒内未识别提示符也未等到安静，改用 `wt_read` / `wt_wait(until='prompt')`。
 - **仅自应答 `ESC[6n`**：其它终端查询（设备属性、窗口尺寸、DEC 模式报告等）不模拟，个别全屏 TUI 可能异常。
