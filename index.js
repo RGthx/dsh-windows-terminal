@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { splitCpr, visibleText } from './lib/cpr.mjs'
 import { decideWait, isEchoOnly, lastContentLine, lastLineIsPrompt, WAIT_DEFAULTS } from './lib/wait.mjs'
 import { ownerKey, ownerShort, terminalAccess } from './lib/ownership.mjs'
+import { formatOwnerLabel } from './lib/owner-label.mjs'
 
 const require = createRequire(import.meta.url)
 const { Terminal } = require('@xterm/headless')
@@ -203,21 +204,163 @@ export function apply(ctx) {
     }
   }
 
-  const describe = (term) => ({
-    id: term.id,
-    title: term.title,
-    shellId: term.shellId,
-    shell: { name: term.shellName, path: term.shellPath, args: term.shellArgs },
-    cwd: term.cwd,
-    cols: term.cols,
-    rows: term.rows,
-    state: term.state,
-    exitCode: term.exitCode,
-    pid: term.pid,
-    origin: term.origin,
-    owner: ownerShort(term.ownerId),
-    control: term.control,
-  })
+  /**
+   * 对话标题：主会话/侧对话用自身标题；子代理归属到其所属的顶层对话（沿 parentSession 往上找根会话标题，
+   * 找不到根标题时退回最近的标题）。标题来自 DSH 的 sessionTitle 服务（纯日志投影，不进模型输入）。
+   */
+  const resolveDialogueTitle = (session) => {
+    if (!session) return null
+    let title = null
+    try {
+      const sessionTitle = ctx.get('sessionTitle')
+      const sessions = ctx.get('sessions')
+      let cursor = session
+      const seen = new Set()
+      for (let depth = 0; depth < 8 && cursor; depth++) {
+        const own = sessionTitle?.get?.(cursor)?.title
+        if (typeof own === 'string' && own.trim().length > 0) title = own.trim()
+        const header = cursor.header
+        if (!header || header.origin !== 'subagent') break
+        const parentId = header.parentSession
+        if (parentId === undefined || parentId === null) break
+        const key = String(parentId)
+        if (seen.has(key)) break
+        seen.add(key)
+        const parent = sessions?.get?.(key)
+        if (!parent || parent === cursor) break
+        cursor = parent
+      }
+    } catch {}
+    return title
+  }
+
+  /** 在 wt_open 时抓取调用方 Agent 的可读归属（名称、父子、对话标题），之后按 ownerId 快照显示。 */
+  const readOwnerMeta = (agent) => {
+    const meta = { agent: null, parent: null, origin: null, title: null, depth: null, parentSessionId: null, siblingIndex: null, siblingCount: null }
+    if (!agent) return meta
+    try {
+      const names = ctx.get('subagents')?.namesOf?.(agent)
+      if (names && typeof names.self === 'string' && names.self.length > 0) meta.agent = names.self
+      if (names && typeof names.parent === 'string' && names.parent.length > 0) meta.parent = names.parent
+      if (names && typeof names.self === 'string' && names.self.length > 0) meta.pathDepth = names.self.split('/').length
+    } catch (error) {
+      diag('owner-names-failed', error)
+    }
+    try {
+      const header = agent.session?.header
+      if (header?.origin) meta.origin = header.origin
+      if (header?.parentSession) meta.parentSessionId = String(header.parentSession)
+      if (Number.isInteger(header?.delegationDepth) && header.delegationDepth > 0) meta.depth = header.delegationDepth
+      else if (header?.origin === 'subagent') meta.depth = Number.isInteger(meta.pathDepth) && meta.pathDepth > 0 ? meta.pathDepth : 1
+      const title = resolveDialogueTitle(agent.session)
+      if (title !== null) meta.title = title
+    } catch (error) {
+      diag('owner-meta-failed', error)
+    }
+    return meta
+  }
+
+  /** 同父下第几个子代理（1-based）/共几个：读父会话的 subagentCatalog 顺序（创建顺序，追加稳定）。 */
+  const siblingCache = new Map()
+  const listDirectSiblings = async (parentSessionId, useCache = true) => {
+    const subagents = ctx.get('subagents')
+    if (!subagents || typeof subagents.listDescendants !== 'function') return null
+    const cached = siblingCache.get(parentSessionId)
+    if (useCache && cached && Date.now() - cached.at < 800) return cached.siblings
+    const entries = await subagents.listDescendants(parentSessionId)
+    const siblings = entries.filter((entry) => String(entry.parentId) === String(parentSessionId))
+    siblingCache.set(parentSessionId, { at: Date.now(), siblings })
+    return siblings
+  }
+
+  /**
+   * 计算“同父下当前拥有终端的子代理”序号（1/3、2/3…）：只统计当前终端列表里出现的同级子代理，
+   * 排序按父会话 subagentCatalog（创建顺序）优先、找不到目录项时按终端创建时间。
+   * DSH 的完整子代理目录会包含历史已结束的子代理，直接拿目录下标会出现 7/9 这种对用户无意义的编号。
+   */
+  const refreshSiblingOrdinals = async (terms) => {
+    const groups = new Map()
+    for (const term of terms) {
+      const meta = term.ownerMeta
+      if (!meta || meta.origin !== 'subagent' || !meta.parentSessionId) continue
+      if (!groups.has(meta.parentSessionId)) groups.set(meta.parentSessionId, [])
+      groups.get(meta.parentSessionId).push(term)
+    }
+    for (const [parentSessionId, group] of groups) {
+      try {
+        const siblings = await listDirectSiblings(parentSessionId, true)
+        const catalogOrder = new Map()
+        if (Array.isArray(siblings)) {
+          siblings.forEach((entry, index) => catalogOrder.set(String(entry.id), index))
+        }
+        // 按 ownerId 聚合：同一子代理可能开多个终端，只算一个序号。
+        const owners = new Map()
+        for (const term of group) {
+          const ownerId = String(term.ownerId)
+          if (!owners.has(ownerId)) owners.set(ownerId, { ownerId, firstAt: term.startedAt ?? 0, terms: [] })
+          owners.get(ownerId).terms.push(term)
+          owners.get(ownerId).firstAt = Math.min(owners.get(ownerId).firstAt, term.startedAt ?? Date.now())
+        }
+        const ordered = [...owners.values()].sort((a, b) => {
+          const ai = catalogOrder.has(a.ownerId) ? catalogOrder.get(a.ownerId) : Number.MAX_SAFE_INTEGER
+          const bi = catalogOrder.has(b.ownerId) ? catalogOrder.get(b.ownerId) : Number.MAX_SAFE_INTEGER
+          return ai !== bi ? ai - bi : a.firstAt - b.firstAt
+        })
+        const count = ordered.length
+        ordered.forEach((owner, index) => {
+          for (const term of owner.terms) {
+            term.ownerMeta.siblingIndex = index + 1
+            term.ownerMeta.siblingCount = count
+          }
+        })
+      } catch (error) {
+        diag('owner-siblings-failed', error)
+      }
+    }
+  }
+
+  /** 列表/侧栏每次读取时，对仍存活的归属会话刷新一次标题（应对自动标题稍后生成或用户重命名）。 */
+  const refreshOwnerMeta = (term) => {
+    const meta = term.ownerMeta
+    if (!meta || !term.ownerId) return meta
+    try {
+      const session = ctx.get('sessions')?.get?.(term.ownerId)
+      if (session) {
+        const title = resolveDialogueTitle(session)
+        if (title !== null) meta.title = title
+        const header = session.header
+        if (Number.isInteger(header?.delegationDepth) && header.delegationDepth > 0) meta.depth = header.delegationDepth
+      }
+    } catch {}
+    return meta
+  }
+
+  const ownerInfoFor = (term) => {
+    if (term.origin !== 'agent') return formatOwnerLabel({ userOwned: true })
+    const meta = refreshOwnerMeta(term)
+    const known = meta !== null && meta !== undefined && (meta.agent !== null || meta.title !== null || meta.origin === 'subagent')
+    return formatOwnerLabel({ ...(meta ?? {}), known, short: ownerShort(term.ownerId) })
+  }
+
+  const describe = (term) => {
+    const ownerInfo = ownerInfoFor(term)
+    return {
+      id: term.id,
+      title: term.title,
+      shellId: term.shellId,
+      shell: { name: term.shellName, path: term.shellPath, args: term.shellArgs },
+      cwd: term.cwd,
+      cols: term.cols,
+      rows: term.rows,
+      state: term.state,
+      exitCode: term.exitCode,
+      pid: term.pid,
+      origin: term.origin,
+      owner: ownerInfo.short,
+      ownerInfo,
+      control: term.control,
+    }
+  }
 
   const broadcastFrame = (term, frame) => {
     for (const send of term.followers) {
@@ -355,7 +498,7 @@ export function apply(ctx) {
     return process.cwd()
   }
 
-  const createTerminal = async ({ title, cwd, cols, rows, origin = 'agent', shellId, ownerId = null }) => {
+  const createTerminal = async ({ title, cwd, cols, rows, origin = 'agent', shellId, ownerId = null, ownerMeta = null }) => {
     const id = crypto.randomUUID()
     const size = { cols: clampCols(cols), rows: clampRows(rows) }
     const shell = await pickShell(shellId)
@@ -415,6 +558,7 @@ export function apply(ctx) {
       rows: size.rows,
       origin,
       ownerId: ownerId === undefined || ownerId === null ? null : String(ownerId),
+      ownerMeta: ownerMeta === undefined || ownerMeta === null ? null : ownerMeta,
       control: origin === 'agent' ? 'agent' : 'user',
       state: 'running',
       exitCode: null,
@@ -691,6 +835,7 @@ export function apply(ctx) {
             }
           }
           if (method === 'GET' && pathname === '/api/wt-term/list') {
+            await refreshSiblingOrdinals([...terminals.values()])
             sendJson(res, 200, { ok: true, terminals: [...terminals.values()].map(describe) })
             return
           }
@@ -796,10 +941,11 @@ export function apply(ctx) {
     async execute(args, exec) {
       const agent = requireAgent(exec)
       const ownerId = ownerKey(agent)
+      const ownerMeta = ownerId === null ? null : readOwnerMeta(agent)
       const base = defaultDirectory(agent)
       let where = base
       if (typeof args.cwd === 'string' && args.cwd.length > 0) where = path.resolve(base, args.cwd)
-      const term = await createTerminal({ title: args.title, cwd: where, cols: args.cols, rows: args.rows, origin: 'agent', shellId: args.shell, ownerId })
+      const term = await createTerminal({ title: args.title, cwd: where, cols: args.cols, rows: args.rows, origin: 'agent', shellId: args.shell, ownerId, ownerMeta })
       const ready = await waitForStartup(term)
       await term.writeChain
       const page = screenPage(term, { count: 12, maxBytes: 16384 })
@@ -928,15 +1074,22 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_list',
-    description: 'List the persistent terminals owned by the dsh-windows-terminal plugin: id, title, state, control (agent/user), origin, owner (opening Agent session prefix; "-" for user terminals), size, pid and cwd. Read-only terminals of other Agent sessions and user terminals are included.',
+    description: 'List the persistent terminals owned by the dsh-windows-terminal plugin: id, title, state, control (agent/user), origin, owner (opening Agent session prefix; "-" for user terminals), size, pid and cwd. Each terminal also includes a readable "归属" line such as 对话「<conversation title>」· 主智能体 lead · #<short id> or 子智能体 <name>（父 <parent>）, or 用户终端（用户创建）; conversation titles and agent/subagent names come from DSH session metadata, with the short id only as fallback. Read-only terminals of other Agent sessions and user terminals are included.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: OUTPUT_SCHEMA, render },
     async execute(_args, exec) {
       requireAgent(exec)
       const all = [...terminals.values()]
       if (all.length === 0) return { text: 'no terminals' }
-      // 注意：这里遍历的是原始 term（字段为 ownerId），不是 describe() 的结果；owner 要现算，否则会显示成 '-'。
-      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} owner=${(ownerShort(t.ownerId) ?? '-').padEnd(8)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
+      await refreshSiblingOrdinals(all)
+      // 注意：这里遍历的是原始 term（字段为 ownerId / ownerMeta），不是 describe() 的结果，归属信息用 ownerInfoFor 现算。
+      const lines = []
+      for (const t of all) {
+        const info = ownerInfoFor(t)
+        lines.push(`${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} owner=${(info.short ?? '-').padEnd(8)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`)
+        lines.push(`    归属: ${info.text}`)
+      }
+      const text = lines.join('\n')
       return { text }
     },
   })
@@ -1067,6 +1220,7 @@ export function apply(ctx) {
         }
         switch (message.op) {
           case 'list': {
+            await refreshSiblingOrdinals([...terminals.values()])
             send({ op: 'list', terminals: [...terminals.values()].map(describe) })
             break
           }

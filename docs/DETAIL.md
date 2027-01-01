@@ -9,6 +9,7 @@
 - Host 输出泵跨 PTY 数据块拦截并自应答 `ESC[6n` 光标查询；输入帧带 `typed` 标志，只有真实按键/粘贴才触发用户接管。
 - 多 Agent 隔离：`wt_open` 记录调用方 `exec.agent.id` 为 `ownerId`；同会话可写/发信号/关闭自己的终端，其它 Agent 会话和用户终端对该 Agent 只读（可用 `wt_read`/`wt_wait`/`wt_list`）。用户可在侧栏或 `dsh-term close` 关闭任意终端。
 - `wt_list` / 侧栏 / CLI 显示归属前缀（去掉 `session-` 后前 8 位）与真实 PID：`handle.pid` 无效时用 `inspectForeground()`，再退回 Windows 进程表查找本 Host 下新出现的匹配 shell 子进程。
+- 可读归属（0.6）：`wt_open` 记录对话标题（`sessionTitle` 投影；子智能体上溯到顶层对话）、智能体名称（`subagents.namesOf()`，主代理 `lead`、子代理名字/路径与父名称）、层级（`delegationDepth`，`二级子智能体`…）以及**同父多子代理序号**（只统计当前终端列表里拥有终端的同级子代理，按父会话目录顺序显示 `子智能体 2/3 sib-b（父 lead）`；只有一个不显示）。侧栏、`dsh-term list`、`wt_list` 显示 `归属: 对话「标题」 · 主智能体 lead · #短ID` / `子智能体 1/3 <name>（父 <parent>）` / `用户终端（用户创建）`，短 id 只作兜底。
 
 ## 在 Windows Terminal 里
 

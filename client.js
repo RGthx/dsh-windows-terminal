@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
       '.wt-pill-user{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#d97706) 18%,transparent);color:var(--dsw-alias-state-warn-primary,#d97706)}',
       '.wt-pill-origin{color:var(--dsw-alias-label-secondary);border-color:var(--dsw-alias-border-l2,#444)}',
       '.wt-meta{color:var(--dsw-alias-label-secondary);font-size:11px;overflow-wrap:anywhere}',
+      '.wt-owner{color:var(--dsw-alias-label-secondary);font-size:12px;overflow-wrap:anywhere}',
       '.wt-cwd{color:var(--dsw-alias-label-secondary);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
       '.wt-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}',
       '.wt-empty{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.6;padding:8px 2px}',
@@ -307,6 +308,9 @@ window.__ModuleLoader__.load({
               h('span', { className: 'wt-pill wt-pill-origin' }, originLabel(term.origin)),
             ),
             h('div', { className: 'wt-meta' }, '#' + id.slice(0, 8) + ' · ' + term.cols + '×' + term.rows + ' · ' + ((term.shell && term.shell.name) || '?') + ' · pid ' + term.pid),
+            h('div', { className: 'wt-owner', key: 'owner' }, '归属：' + (term.ownerInfo && term.ownerInfo.text
+              ? term.ownerInfo.text
+              : (term.origin === 'agent' ? (term.owner ? 'Agent 终端 · #' + term.owner : 'Agent 终端') : '用户终端（用户创建）'))),
             h('div', { className: 'wt-cwd', title: term.cwd }, term.cwd),
             h('div', { className: 'wt-actions' },
               running

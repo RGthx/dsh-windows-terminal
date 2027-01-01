@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.6.0 — 2027-01-02
+
+### 可读归属标签（用户视角）
+
+- `wt_open` 记录用户可读归属：对话标题（`ctx.get('sessionTitle').get(session)`；子智能体沿 `parentSession` 上溯到所属顶层对话）、智能体名称（`ctx.get('subagents').namesOf(agent)`：主智能体 `lead`、子智能体名字/路径）、父子名称、子代理层级（`session.header.origin` / `delegationDepth`；直接子代理显示“子智能体”，更深显示“二级/三级…子智能体”，缺字段时用名称路径段数兜底）。标题缺失显示 `对话（未命名）`，列表/侧栏对仍存活的归属会话刷新标题。
+- **同父多子代理序号**：同一父智能体下、当前拥有终端的子代理按父会话目录顺序显示 `子智能体 1/3 sib-a（父 lead）`、`子智能体 2/3 sib-c（父 lead）`、`子智能体 3/3 sib-b（父 lead）`（只有一个时不显示序号；同一子代理开多个终端只占一个序号；历史已结束、没有终端的子代理不参与计数）。`wt_list`、桥接 `list`、HTTP `/api/wt-term/list` 读取时异步刷新（800ms 缓存）。
+- `describe` / `/api/wt-term/list` 新增 `ownerInfo`（`short`、`dialogueTitle`、`agentName`、`parentName`、`isSubagent`、`depth`、`levelLabel`、`siblingIndex`、`siblingCount`、`known`、`text`）；短 id 只作末尾兜底，用户终端显示 `用户终端（用户创建）`，老终端/无元数据显示 `Agent 终端 · #<short>`。
+- 侧栏每个终端卡片新增“归属：……”一行；`dsh-term list` 与 `wt_list` 在每个终端下显示 `归属: ……`。
+- 新增 `lib/owner-label.mjs` 与 `test/owner-label.test.mjs`；单测增至 43 项。
+- 真机验证：主会话 `wt-owner-root` 显示 `对话「开发 DSH 与 Windows Terminal 互通插件」 · 主智能体 lead · #444d047d`；同时创建三个同级子代理 `sib-a` / `sib-b` / `sib-c` 各开终端后显示 `子智能体 1/3 sib-a（父 lead）`、`2/3 sib-c（父 lead）`、`3/3 sib-b（父 lead）`，均指向同一顶层对话。
+
 ## 0.5.1 — 2027-01-02
 
 ### 修复

@@ -142,6 +142,10 @@ function printList(terminals) {
     const owner = String(t.owner ?? '-').padEnd(8)
     const meta = `${String(t.state).padEnd(6)} ${String(t.control).padEnd(5)} ${String(t.origin).padEnd(5)} ${owner} ${String(t.cols) + 'x' + String(t.rows)}`
     console.log(`${id.slice(0, 8)}   ${meta}  ${t.title}  @ ${t.cwd ?? ''}`)
+    const info = t.ownerInfo && typeof t.ownerInfo.text === 'string'
+      ? t.ownerInfo.text
+      : (t.owner ? `Agent 终端 · #${t.owner}` : (t.origin === 'user' ? '用户终端（用户创建）' : 'Agent 终端'))
+    console.log(`            归属: ${info}`)
   }
   console.log('\n用 dsh-term attach <ID前缀> 接入。')
 }

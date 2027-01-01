@@ -15,8 +15,8 @@
 | `index.js` | DSH Host 插件：`ctx.subprocess.spawnTerminal` 起 PTY；`@xterm/headless` + `@xterm/addon-serialize` 维护可读屏幕与快照；注册 `wt_*` 工具；自己实现控制权；在 `127.0.0.1` 开临时端口 + 随机令牌（写到 `~/.dsh/dsh-windows-terminal/endpoint.json`）供 Windows Terminal 客户端接入 |
 | `client.js` | DSH Web/Desktop 客户端：右侧栏新增「Windows 终端」页（实时列出终端、状态、控制者，提供打开 / 新建 / 关闭操作和 shell 选择），会话标题栏加一个「Windows 终端」入口按钮，可一键注册/移除 Windows Terminal 配置 |
 | `bin/dsh-term.mjs` / `bin/dsh-term.cmd` | Windows Terminal 侧客户端（Node 18+，零额外依赖）：alt-screen 渲染快照与实时输出、原始模式转发按键 |
-| `lib/` | 纯逻辑模块（无 I/O，可单测）：`cpr.mjs` 流式拦截 `ESC[6n`、`input.mjs` 输入序列分类、`wait.mjs` 提示符识别与等待判定、`ownership.mjs` 终端归属与访问策略 |
-| `test/` | `node:test` 自动化测试：CPR 任意分块、输入分类、等待状态机与提示符识别、归属与访问策略（`npm test`） |
+| `lib/` | 纯逻辑模块（无 I/O，可单测）：`cpr.mjs` 流式拦截 `ESC[6n`、`input.mjs` 输入序列分类、`wait.mjs` 提示符识别与等待判定、`ownership.mjs` 终端归属与访问策略、`owner-label.mjs` 可读归属标签（标题、主/子智能体、同父序号、层级） |
+| `test/` | `node:test` 自动化测试：CPR 任意分块、输入分类、等待状态机与提示符识别、归属与访问策略、可读归属标签（`npm test`，43 项） |
 | `.github/workflows/test.yml` | GitHub Actions：`windows-latest` 上 Node 18/22 跑 `npm test` |
 | Windows Terminal fragment | 由 `dsh-term wt-profile install` 或侧栏按钮写入 `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\dsh-windows-terminal\dsh-windows-terminal.json`：新标签菜单出现「DSH 终端」配置 |
 
@@ -27,11 +27,11 @@
 | 工具 | 作用 |
 | --- | --- |
 | `wt_shells()` | 列出本机可用 shell：PowerShell 7（`pwsh`）、Windows PowerShell（`powershell`）、cmd、Git Bash、WSL 发行版（`wsl:<发行版>`） |
-| `wt_open(title?, cwd?, cols?, rows?, shell?)` | 新建一个 Agent 终端（`origin=agent`、`control=agent`），`shell` 取 `wt_shells` 的 id，省略则优先 PowerShell 7；返回终端 id、`ready`（`prompt` 识别到提示符 / `quiet` 输出已安静但提示符未识别 / `timeout` 仍在启动）与初始屏幕 |
+| `wt_open(title?, cwd?, cols?, rows?, shell?)` | 新建一个属于调用方 Agent 会话的终端（`origin=agent`、`control=agent`），记录可读归属（对话标题、主/子智能体名称与父名称、层级、同父序号、会话短 id）；`shell` 取 `wt_shells` 的 id，省略则优先 PowerShell 7；返回终端 id、`ready`（`prompt` 识别到提示符 / `quiet` 输出已安静但提示符未识别 / `timeout` 仍在启动）与初始屏幕 |
 | `wt_send(id, text, submit?, lines?, timeoutMs?)` | 向终端写入（默认回车），等待命令稳定后返回屏幕尾部与 `wait` 结果（见下）；`timeoutMs` 默认 12000、最大 300000；仅创建该终端的 Agent 会话可写；`control=user` 或其它会话的终端**拒绝** |
 | `wt_wait(id, until?, timeoutMs?, lines?)` | 只读等待：`until=settled`（默认）在当前安静/忙即返回；`until=prompt` 用于长命令，等到识别到 shell 提示符返回（`wait=prompt`）或超时；不写入、不改控制权，`control=user`、用户终端和其它 Agent 会话的终端都可用 |
 | `wt_read(id, lines?, offset?)` | 只读查看渲染屏幕（含回滚），任何控制状态、任何 Agent 会话都可用 |
-| `wt_list()` | 列出本插件持有的全部终端：id、状态、控制者、来源、归属（`owner=` 创建者会话前缀，用户终端为 `-`）、尺寸、标题、pid、cwd |
+| `wt_list()` | 列出本插件持有的全部终端：id、状态、控制者、来源、归属（`owner=` 创建者会话短 id，用户终端为 `-`）、尺寸、标题、pid、cwd；每个终端另附一行可读归属，例如 `归属: 对话「开发 DSH 与 Windows Terminal 互通插件」 · 主智能体 lead · #444d047d`、`子智能体 2/3 sib-b（父 lead） · #12325bdb` 或 `用户终端（用户创建）` |
 | `wt_signal(id, signal)` | 向前台进程组发 SIGINT/SIGTERM/SIGTSTP/SIGHUP；`control=user`、用户终端或其它 Agent 会话的终端拒绝 |
 | `wt_close(id)` | 关闭调用方 Agent 会话自己创建的终端并终止其进程范围，断开已接入的 Windows Terminal 客户端；其它 Agent 会话的终端和用户终端拒绝（用户可用侧栏或 `dsh-term close` 关闭） |
 
@@ -55,6 +55,18 @@
 - **用户终端**（`dsh-term new`、侧栏“新建终端”创建，`origin=user`）对所有 Agent 只读，不可写、不可发信号、不可关闭；用户仍可在 Windows Terminal 里直接操作，或用侧栏/`dsh-term close` 关闭。
 - 当前默认是“同会话可写、跨会话只读”，没有共享写入开关；旧终端或拿不到身份信息的调用方（`ownerId`/caller 为 null）为兼容仍可写。
 - 终端表仍是全局的（用户可在侧栏看到全部终端），隔离作用于 Agent 工具写入/信号/关闭权限，不改变 `wt_read` 的可见性。
+
+### 可读归属标签（v0.6，用户视角）
+
+`wt_open` 时从 DSH 读取并记录归属，用户不该靠冷冰冰的 SessionId 认终端：
+
+- **对话标题**：来自 `ctx.get('sessionTitle').get(session)`（纯日志投影，不进模型输入）。子智能体沿 `session.header.parentSession` 上溯到所属顶层对话，显示该对话标题；标题缺失显示 `对话（未命名）`，列表/侧栏会对仍存活的会话刷新标题。
+- **智能体名称**：来自 `ctx.get('subagents').namesOf(agent)`——主智能体固定为 `lead`；子智能体是用户起的名字（如 `sib-a`）或未命名时的自动名（`agent-1`…），并带父名称。
+- **角色与层级**：`session.header.origin === 'subagent'` 判定子智能体；`session.header.delegationDepth` 给出嵌套层级——直接子代理显示 `子智能体`，更深显示 `二级子智能体`、`三级子智能体`…（缺字段时用名称路径段数兜底）。当前 DSH 的 `maxDepth` 默认通常为 1，深层支持为将来配置预留。
+- **同级序号**：同一父智能体下**当前拥有终端的子代理**会按父会话子代理目录顺序显示 `1/3`、`2/3`、`3/3`（只有一个时不显示序号；同一子代理开多个终端只占一个序号）。按“当前终端列表”计数而不是整个历史目录，否则历史已结束的子代理会让新终端显示成 `7/9` 这种无意义编号。
+- **短 id 兜底**：`#444d047d` 只作末尾小字排障；旧终端或拿不到元数据时显示 `Agent 终端 · #<short>`，用户终端显示 `用户终端（用户创建）`。
+
+显示位置：侧栏每个终端卡片新增“归属：……”一行（`client.js` 读取 `/api/wt-term/list` 的 `ownerInfo`）；`dsh-term list` 与 `wt_list` 同样在每个终端下标 `归属: ……`；`ownerInfo` 含 `short`、`dialogueTitle`、`agentName`、`parentName`、`isSubagent`、`depth`、`levelLabel`、`siblingIndex`、`siblingCount`、`known`、`text`。
 
 ## 控制权（插件自己实现）
 
@@ -160,6 +172,10 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
   - **真机跨会话验证（两个独立子代理会话 `iso-probe-3` / `iso-probe-4`）**：子代理 `wt_list` 可见父终端；对父终端 `wt_send("echo CHILD-HIJACK")`、`wt_signal(SIGINT)`、`wt_close` 全部被拒（报错含 `belongs to another Agent session (owner=444d047d)`）；`wt_read` / `wt_wait` 成功且屏幕没有出现 `CHILD-HIJACK`；子代理自己 `wt_open` 的终端可 `wt_send`（`wait=prompt`）并 `wt_close`。两个不同路由的子代理结果一致。
   - 子代理复测暴露出 `wt_list` 的 owner 列显示为 `-`（工具误读原始 term 的 `t.owner` 而不是 `ownerId`），已在 0.5.1 修复。
   - **0.5.1 PID 修复**：DSH 0.4.0-rc.2 的 `spawnTerminal()` 句柄实测 `pid=0`、`inspectForeground()` 也返回 `processGroupId=0`。现在依次尝试 `handle.pid` → `inspectForeground()` → Windows 进程表（本 Host 下新出现、名称匹配所启动 shell 的子进程，带 PID 认领避免重复）。真机验证：`wt_open` 返回 `pid: 6072`，`wt_list` 显示 `owner=444d047d pid=6072`，shell 内 `$PID` 输出 `6072`，系统进程表 6072 是 Host（17496）下的 `pwsh.exe`，终端持续存活且 `wt_send` 正常；侧栏显示的 pid 来自同一 `describe` 数据。
+- **P2 可读归属标签（2027-01-02，v0.6.0）**：真机 `wt_list` / `dsh-term list` 显示
+  `归属: 对话「开发 DSH 与 Windows Terminal 互通插件」 · 主智能体 lead · #444d047d`；
+  父会话同时创建三个同级子代理 `sib-a` / `sib-b` / `sib-c` 各开一个终端后，父会话 `wt_list` 显示
+  `子智能体 1/3 sib-a（父 lead） · #ad4cac0c`、`子智能体 2/3 sib-c（父 lead） · #aea017e6`、`子智能体 3/3 sib-b（父 lead） · #12325bdb`（顺序按父会话子代理目录；同属对话「开发 DSH 与 Windows Terminal 互通插件」）。`npm test` 43 项通过（新增 `test/owner-label.test.mjs`）。
 
 ## 跨机器使用 / 安装条件
 
@@ -190,6 +206,7 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **UI 的 HTTP 接口走浏览器的登录态**：`/api/wt-term/*` 与其他 DSH Web 路由一样要求会话认证，未带凭据的 curl 返回 401；面板经同源 fetch 调用。
 - **只自应答光标位置查询**：Host 仅拦截并应答 `ESC[6n`（已解决 PSReadLine 的查询循环）；其它终端查询（设备属性、窗口尺寸、DEC 模式报告等）仍不模拟，普通 shell/REPL/ssh/分页器可用，个别全屏 TUI 可能异常。
 - **多 Agent 隔离边界**：终端表仍是全局的（`wt_list`/`wt_read`/`wt_wait` 对所有 Agent 可见）；隔离的是写入/信号/关闭权限。没有跨 Agent 共享写入开关；旧终端或无身份调用方为兼容仍可写。用户终端对所有 Agent 只读。
+- **归属标签是创建时快照 + 存活会话刷新**：对话标题/子代理名称在 `wt_open` 时抓取；子代理结束、会话不再存活时保留创建时快照，不回查历史存储；拿不到 `sessionTitle`/`subagents` 服务或标题尚未生成时退化为 `对话（未命名）` 或 `Agent 终端 · #短ID`。同级序号只统计当前终端列表里拥有终端的子代理（不是全部历史子代理）；`lead` 是 DSH 给根智能体的固定名。
 - **PID 解析兜底依赖 Windows 进程表**：`handle.pid` 为 0 时用本机 Windows PowerShell + CIM 查本 Host 的子进程（每次 `wt_open` 多几百毫秒）；若拿不到（非 Windows、CIM 失败或找不到匹配候选）则 pid 仍为 `unknown`/`null`。进程表查询按 `ParentProcessId=本 Host` 过滤并排除已认领的 PID。
 - **桥接端点仍是本机信任模型**：`endpoint.json` 含随机令牌，本机同用户进程可读即可控制终端；`close`/`create` 等桥接操作不需要 DSH 登录态（由本机令牌保护）。慢客户端（发送积压超过 4MB）会被断开，重新运行 `dsh-term attach` 可获取快照。
 - **依赖 DSH 0.4.0-rc.2 核心接口**：`ctx.subprocess.spawnTerminal` 与 `ctx.tools.register` 的原始工具定义格式；升级后可能需要适配。
@@ -202,6 +219,6 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 npm test
 ```
 
-测试用 Node 内置 `node:test`（Node 18+），不需要 Windows Terminal，也不启动 PTY；覆盖 `lib/cpr.mjs`、`lib/input.mjs`、`lib/wait.mjs`、`lib/ownership.mjs` 的纯逻辑，共 33 个用例。GitHub Actions 工作流 `.github/workflows/test.yml` 会在 `windows-latest` 的 Node 18/22 上运行 `npm test`。`index.js` 与 `bin/dsh-term.mjs` 只做薄封装，真机行为（提示符识别、`inspectActivity()`、WT 回包、Windows Terminal attach、归属校验）按上文“已验证”清单人工冒烟。
+测试用 Node 内置 `node:test`（Node 18+），不需要 Windows Terminal，也不启动 PTY；覆盖 `lib/cpr.mjs`、`lib/input.mjs`、`lib/wait.mjs`、`lib/ownership.mjs`、`lib/owner-label.mjs` 的纯逻辑，共 43 个用例。GitHub Actions 工作流 `.github/workflows/test.yml` 会在 `windows-latest` 的 Node 18/22 上运行 `npm test`。`index.js` 与 `bin/dsh-term.mjs` 只做薄封装，真机行为（提示符识别、`inspectActivity()`、WT 回包、Windows Terminal attach、归属校验、可读归属标签）按上文“已验证”清单人工冒烟。
 
 诊断：设置环境变量 `DSH_WT_DEBUG=1` 后，Host 会把诊断事件（终端退出/失败、桥接错误、慢客户端丢弃、消息过大、attach 失败等）追加到 `~/.dsh/dsh-windows-terminal/debug.log`（NDJSON，内存中始终保留最近 200 条，`dsh-term doctor` 显示最近 10 条）。桥接端点先写临时文件再原子替换 `endpoint.json`；单个桥接消息上限 2MB，慢客户端发送积压超过 4MB 会被断开。
