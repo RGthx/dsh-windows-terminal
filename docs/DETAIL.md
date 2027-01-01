@@ -7,6 +7,7 @@
 - 让 Agent 调用 `wt_shells` 查看可用 shell，`wt_open` 打开一个 Agent 终端（`control=agent`，可指定 `shell`）。
 - Agent 用 `wt_send` 写入命令并拿回屏幕尾部与 `wait` 结果（`prompt` 已完成 / `inferred_idle` 可能在等输入 / `busy` 前台仍在跑 / `no_output` / `timeout`）；用 `wt_wait` 只读等待（`until='settled'` 或 `'prompt'` 用于长命令）；用 `wt_read` 随时只读查看。
 - Host 输出泵跨 PTY 数据块拦截并自应答 `ESC[6n` 光标查询；输入帧带 `typed` 标志，只有真实按键/粘贴才触发用户接管。
+- 多 Agent 隔离：`wt_open` 记录调用方 `exec.agent.id` 为 `ownerId`；同会话可写/发信号/关闭自己的终端，其它 Agent 会话和用户终端对该 Agent 只读（可用 `wt_read`/`wt_wait`/`wt_list`）。用户可在侧栏或 `dsh-term close` 关闭任意终端。
 
 ## 在 Windows Terminal 里
 
@@ -14,6 +15,8 @@
 bin\dsh-term.cmd new [--shell pwsh|powershell|cmd|git-bash|wsl:<发行版>]   :: 新建用户终端并接入
 bin\dsh-term.cmd attach [ID前缀]                                          :: 接入终端（省略时列出终端供选择）
 bin\dsh-term.cmd open <ID前缀>                                            :: 由 Host 启动 WT 新标签并接入
+bin\dsh-term.cmd close <ID前缀>                                           :: 关闭终端（与侧栏“关闭”相同）
+bin\dsh-term.cmd doctor                                                   :: 诊断端点/桥接/诊断事件/WT 配置
 bin\dsh-term.cmd wt-profile install|status|remove                          :: 注册/查看/移除「DSH 终端」WT 配置
 ```
 
@@ -32,8 +35,14 @@ bin\dsh-term.cmd wt-profile install|status|remove                          :: �
 
 插件自行探测：PowerShell 7（pwsh，经 `cmd /c where pwsh` 绕过 WindowsApps 别名的 stat EACCES）、Windows PowerShell、cmd、Git Bash、WSL 发行版（`wsl.exe -l -q`）。Agent 用 `wt_shells` 查看、`wt_open(shell=...)` 选择；侧栏新建下拉与 `dsh-term new --shell` 同样可选。
 
+## 诊断与可靠性
+
+- `endpoint.json` 先写临时文件再原子替换；桥接单条消息上限 2MB；慢客户端积压超过 4MB 会被断开（重新 attach 会拿快照）。
+- Host 内存保留最近 200 条诊断事件（终端退出/失败、桥接错误、消息过大、慢客户端丢弃、attach 失败等）；`DSH_WT_DEBUG=1` 时同时追加到 `~/.dsh/dsh-windows-terminal/debug.log`；`dsh-term doctor` 展示最近 10 条并检查 Node、端点、连接、Host 与 WT 配置。
+- `package.json` 声明 `engines.dsh: "^0.4.0-rc.2"`；Host 启动时检查 `ctx.subprocess.spawnTerminal` 是否存在。
+
 限制见包根目录 README.md（进程内持久、仅自应答光标位置查询 `ESC[6n`、依赖 DSH 0.4.0-rc.2 接口、WT fragment 需重启 WT、WSL 冷启动较慢等）。
 
 ## 测试
 
-根目录 `npm test` 用 Node 内置 `node:test` 跑纯逻辑单测（CPR 任意分块、输入分类、提示符识别与等待状态机）；真机行为见 README「已验证」。
+根目录 `npm test` 用 Node 内置 `node:test` 跑 33 个纯逻辑单测（CPR 任意分块、输入分类、提示符识别与等待状态机、归属与访问策略）；CI 在 `windows-latest` 的 Node 18/22 上运行；真机行为见 README「已验证」。

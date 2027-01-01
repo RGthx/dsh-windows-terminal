@@ -19,6 +19,7 @@ import { spawn, execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { splitCpr, visibleText } from './lib/cpr.mjs'
 import { decideWait, isEchoOnly, lastContentLine, lastLineIsPrompt, WAIT_DEFAULTS } from './lib/wait.mjs'
+import { ownerKey, ownerShort, terminalAccess } from './lib/ownership.mjs'
 
 const require = createRequire(import.meta.url)
 const { Terminal } = require('@xterm/headless')
@@ -32,6 +33,8 @@ const ENDPOINT_FILE = path.join(STATE_DIR, 'endpoint.json')
 const MAX_COLS = 500
 const MAX_ROWS = 300
 const SCROLLBACK = 4000
+const MAX_BRIDGE_LINE = 2 * 1024 * 1024
+const MAX_SOCKET_BACKLOG = 4 * 1024 * 1024
 
 const OUTPUT_SCHEMA = {
   type: 'object',
@@ -137,6 +140,29 @@ function screenSignature(term) {
 /* --------------------------------- 插件体 --------------------------------- */
 
 export function apply(ctx) {
+  if (!ctx.subprocess || typeof ctx.subprocess.spawnTerminal !== 'function') {
+    throw new Error('dsh-windows-terminal requires a DSH host with ctx.subprocess.spawnTerminal (tested with DSH 0.4.0-rc.2)')
+  }
+  const DIAG_LIMIT = 200
+  const diagnostics = []
+  const debugFlag = process.env.DSH_WT_DEBUG
+  const debugLogFile = typeof debugFlag === 'string' && debugFlag.length > 0 && debugFlag !== '0' && debugFlag.toLowerCase() !== 'false'
+    ? path.join(STATE_DIR, 'debug.log')
+    : ''
+  /** 记录诊断事件到内存环形缓冲；设置 DSH_WT_DEBUG=1 时同时追加到 state 目录的 debug.log（NDJSON）。 */
+  const diag = (event, detail) => {
+    const entry = { t: new Date().toISOString(), event }
+    if (detail !== undefined) entry.detail = detail instanceof Error ? (detail.message || String(detail)) : String(detail)
+    diagnostics.push(entry)
+    if (diagnostics.length > DIAG_LIMIT) diagnostics.shift()
+    if (debugLogFile !== '') {
+      try {
+        fs.mkdirSync(STATE_DIR, { recursive: true })
+        fs.appendFileSync(debugLogFile, JSON.stringify(entry) + '\n')
+      } catch {}
+    }
+    return entry
+  }
   const token = crypto.randomBytes(24).toString('hex')
   const sockets = new Set()
   const terminals = new Map()
@@ -155,6 +181,7 @@ export function apply(ctx) {
     exitCode: term.exitCode,
     pid: term.pid,
     origin: term.origin,
+    owner: ownerShort(term.ownerId),
     control: term.control,
   })
 
@@ -294,7 +321,7 @@ export function apply(ctx) {
     return process.cwd()
   }
 
-  const createTerminal = async ({ title, cwd, cols, rows, origin = 'agent', shellId }) => {
+  const createTerminal = async ({ title, cwd, cols, rows, origin = 'agent', shellId, ownerId = null }) => {
     const id = crypto.randomUUID()
     const size = { cols: clampCols(cols), rows: clampRows(rows) }
     const shell = await pickShell(shellId)
@@ -322,6 +349,7 @@ export function apply(ctx) {
       cols: size.cols,
       rows: size.rows,
       origin,
+      ownerId: ownerId === undefined || ownerId === null ? null : String(ownerId),
       control: origin === 'agent' ? 'agent' : 'user',
       state: 'running',
       exitCode: null,
@@ -375,10 +403,12 @@ export function apply(ctx) {
       if (term.state !== 'running') return
       term.state = 'exited'
       term.exitCode = outcome.exitCode
+      diag('terminal-exit', `${term.id.slice(0, 8)} code=${outcome.exitCode}`)
       broadcastState(term)
-    }, () => {
+    }, (error) => {
       if (term.state !== 'running') return
       term.state = 'failed'
+      diag('terminal-failed', error)
       broadcastState(term)
     })
     return term
@@ -665,9 +695,25 @@ export function apply(ctx) {
     return exec.agent
   }
 
+  const accessError = (term, access, action) => {
+    if (access.reason === 'other-agent') {
+      return new Error(`terminal ${term.id.slice(0, 8)} belongs to another Agent session (owner=${ownerShort(term.ownerId) ?? 'unknown'}); only wt_read/wt_wait/wt_list are allowed from this session`)
+    }
+    if (access.reason === 'user-owned') {
+      return new Error(`terminal ${term.id.slice(0, 8)} is owned by the user; Agents can only wt_read/wt_wait/wt_list it${action === 'close' ? ' (close it from the DSH sidebar or run dsh-term close)' : ''}`)
+    }
+    return new Error(`terminal ${term.id.slice(0, 8)} is not accessible`)
+  }
+
+  const assertTerminalAccess = (term, exec, action) => {
+    const access = terminalAccess(term, ownerKey(requireAgent(exec)))
+    if (action === 'close' ? access.closable : access.writable) return
+    throw accessError(term, access, action)
+  }
+
   ctx.tools.register({
     name: 'wt_open',
-    description: 'Open a new persistent terminal owned by the dsh-windows-terminal plugin (shown in Windows Terminal via the plugin\'s own clients). Returns a terminal id. State survives across tool calls; the user can type in Windows Terminal at any time to take over, and pressing F2 there hands control back to the Agent (if the status bar asks to confirm, F2 again). Reports ready=prompt (shell prompt detected), ready=quiet (output settled but prompt not recognized) or ready=timeout (still starting; try wt_read/wt_wait).',
+    description: 'Open a new persistent terminal owned by the calling Agent session (shown in Windows Terminal via the plugin\'s own clients). Returns a terminal id. State survives across tool calls; only the Agent session that opened it can write, signal or close it - other Agent sessions may wt_read/wt_wait/wt_list it. The user can type in Windows Terminal at any time to take over, and pressing F2 there hands control back to the Agent (if the status bar asks to confirm, F2 again). Reports ready=prompt (shell prompt detected), ready=quiet (output settled but prompt not recognized) or ready=timeout (still starting; try wt_read/wt_wait).',
     parameters: {
       type: 'object',
       properties: {
@@ -682,10 +728,11 @@ export function apply(ctx) {
     output: { schema: OUTPUT_SCHEMA, render },
     async execute(args, exec) {
       const agent = requireAgent(exec)
+      const ownerId = ownerKey(agent)
       const base = defaultDirectory(agent)
       let where = base
       if (typeof args.cwd === 'string' && args.cwd.length > 0) where = path.resolve(base, args.cwd)
-      const term = await createTerminal({ title: args.title, cwd: where, cols: args.cols, rows: args.rows, origin: 'agent', shellId: args.shell })
+      const term = await createTerminal({ title: args.title, cwd: where, cols: args.cols, rows: args.rows, origin: 'agent', shellId: args.shell, ownerId })
       const ready = await waitForStartup(term)
       await term.writeChain
       const page = screenPage(term, { count: 12, maxBytes: 16384 })
@@ -732,6 +779,7 @@ export function apply(ctx) {
       const found = findTerminal(String(args.id))
       if (found.error !== undefined) throw new Error(found.error)
       const term = found.term
+      assertTerminalAccess(term, exec, 'write')
       if (term.state !== 'running') throw new Error('terminal is not running')
       if (term.control !== 'agent') throw new Error('The user has taken over this terminal; use wt_read to look, or wait until the user hands it back (press F2 in the attached Windows Terminal client; if asked to confirm, F2 again).')
       const submit = args.submit !== false
@@ -785,7 +833,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_read',
-    description: 'Read the rendered screen (including scrollback) of a dsh-windows-terminal terminal without changing control. Works whether the Agent or the user controls the terminal.',
+    description: 'Read the rendered screen (including scrollback) of a dsh-windows-terminal terminal without changing control. Works whether the Agent or the user controls the terminal, and on terminals opened by other Agent sessions.',
     parameters: {
       type: 'object',
       properties: {
@@ -813,21 +861,21 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_list',
-    description: 'List the persistent terminals owned by the dsh-windows-terminal plugin: id, title, state, control (agent/user), origin, size, pid and cwd.',
+    description: 'List the persistent terminals owned by the dsh-windows-terminal plugin: id, title, state, control (agent/user), origin, owner (opening Agent session prefix; "-" for user terminals), size, pid and cwd. Read-only terminals of other Agent sessions and user terminals are included.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: OUTPUT_SCHEMA, render },
     async execute(_args, exec) {
       requireAgent(exec)
       const all = [...terminals.values()]
       if (all.length === 0) return { text: 'no terminals' }
-      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
+      const text = all.map((t) => `${t.id.slice(0, 8)}  ${t.state.padEnd(6)} ${t.control.padEnd(5)} ${t.origin.padEnd(5)} owner=${(t.owner ?? '-').padEnd(8)} ${t.cols}x${t.rows}  ${t.title}  pid=${t.pid ?? 'unknown'}  ${t.cwd}`).join('\n')
       return { text }
     },
   })
 
   ctx.tools.register({
     name: 'wt_signal',
-    description: 'Deliver a signal (SIGINT, SIGTERM, SIGTSTP, SIGHUP) to the foreground process group of a dsh-windows-terminal terminal. Refused while the user controls the terminal.',
+    description: 'Deliver a signal (SIGINT, SIGTERM, SIGTSTP, SIGHUP) to the foreground process group of a dsh-windows-terminal terminal. Refused while the user controls the terminal, and on user terminals or terminals opened by another Agent session.',
     parameters: {
       type: 'object',
       properties: {
@@ -843,6 +891,7 @@ export function apply(ctx) {
       const found = findTerminal(String(args.id))
       if (found.error !== undefined) throw new Error(found.error)
       const term = found.term
+      assertTerminalAccess(term, exec, 'write')
       if (term.state !== 'running') throw new Error('terminal is not running')
       if (term.control !== 'agent') throw new Error('The user has taken over this terminal; signals are refused until the user hands it back.')
       const delivered = await term.handle.signalForeground(args.signal)
@@ -852,7 +901,7 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'wt_close',
-    description: 'Close a dsh-windows-terminal terminal and terminate its process range. Windows Terminal clients attached to it are disconnected.',
+    description: 'Close a dsh-windows-terminal terminal opened by the calling Agent session and terminate its process range. Windows Terminal clients attached to it are disconnected. Terminals opened by other Agent sessions or by the user are refused (use wt_read/wt_wait on them; the user can close them from the DSH sidebar or dsh-term close).',
     parameters: {
       type: 'object',
       properties: { id: { type: 'string', description: 'Terminal id (or unique prefix).' } },
@@ -864,6 +913,7 @@ export function apply(ctx) {
       requireAgent(exec)
       const found = findTerminal(String(args.id))
       if (found.error !== undefined) throw new Error(found.error)
+      assertTerminalAccess(found.term, exec, 'close')
       await closeTerminal(found.term)
       return { text: `closed terminal ${found.term.id}` }
     },
@@ -879,7 +929,18 @@ export function apply(ctx) {
       let attached = null
 
       const send = (message) => {
-        if (!socket.destroyed) socket.write(JSON.stringify(message) + '\n')
+        if (socket.destroyed) return
+        if (socket.writableLength > MAX_SOCKET_BACKLOG) {
+          diag('slow-client-dropped', `backlog=${socket.writableLength} bytes`)
+          try { socket.destroy() } catch {}
+          return
+        }
+        try {
+          socket.write(JSON.stringify(message) + '\n')
+        } catch (error) {
+          diag('socket-write-failed', error)
+          try { socket.destroy() } catch {}
+        }
       }
 
       const detach = (notify) => {
@@ -920,6 +981,7 @@ export function apply(ctx) {
         } catch (error) {
           term.followers.delete(follower)
           if (attached === term) attached = null
+          diag('attach-failed', error)
           send({ op: 'error', message: `attach 失败：${error instanceof Error ? error.message : String(error)}` })
         }
       }
@@ -968,8 +1030,34 @@ export function apply(ctx) {
                 broadcastState(term)
               }
               term.lastActivity = Date.now()
-              void term.handle.write(message.data).catch(() => {})
+              void term.handle.write(message.data).catch((error) => diag('input-write-failed', error))
             }
+            break
+          }
+          case 'close': {
+            const found = findTerminal(String(message.terminalId ?? ''))
+            if (found.error !== undefined) {
+              send({ op: 'closeResult', ok: false, error: found.error })
+              break
+            }
+            await closeTerminal(found.term)
+            send({ op: 'closeResult', ok: true, terminalId: found.term.id })
+            break
+          }
+          case 'diagnostics': {
+            send({
+              op: 'diagnostics',
+              data: {
+                bridge: 'dsh-windows-terminal',
+                bridgeVersion: 2,
+                node: process.version,
+                pid: process.pid,
+                uptimeSec: Math.round(process.uptime()),
+                terminalCount: terminals.size,
+                debugLogFile: debugLogFile || null,
+                diagnostics: diagnostics.slice(-50),
+              },
+            })
             break
           }
           case 'resize': {
@@ -1059,24 +1147,43 @@ export function apply(ctx) {
       socket.setEncoding('utf8')
       socket.on('data', (chunk) => {
         buffer += chunk
+        if (buffer.length > MAX_BRIDGE_LINE && buffer.indexOf('\n') === -1) {
+          diag('bridge-line-too-large', `pending=${buffer.length} bytes`)
+          send({ op: 'error', message: '消息过大' })
+          try { socket.destroy() } catch {}
+          return
+        }
         let index
         while ((index = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, index).trim()
           buffer = buffer.slice(index + 1)
           if (line.length === 0) continue
+          if (line.length > MAX_BRIDGE_LINE) {
+            diag('bridge-line-too-large', `line=${line.length} bytes`)
+            send({ op: 'error', message: '消息过大' })
+            try { socket.destroy() } catch {}
+            return
+          }
           let message
           try {
             message = JSON.parse(line)
-          } catch {
+          } catch (error) {
+            diag('bridge-bad-json', error)
             send({ op: 'error', message: '消息不是合法 JSON' })
             continue
           }
           void handle(message).catch((error) => {
+            diag('bridge-handler-failed', error)
             send({ op: 'error', message: error instanceof Error ? error.message : String(error) })
           })
         }
+        if (buffer.length > MAX_BRIDGE_LINE) {
+          diag('bridge-line-too-large', `tail=${buffer.length} bytes`)
+          send({ op: 'error', message: '消息过大' })
+          try { socket.destroy() } catch {}
+        }
       })
-      socket.on('error', () => {})
+      socket.on('error', (error) => { diag('socket-error', error) })
       socket.on('close', () => {
         sockets.delete(socket)
         detach(false)
@@ -1084,16 +1191,24 @@ export function apply(ctx) {
     })
 
     server.on('error', (error) => {
+      diag('bridge-server-error', error)
       ctx.logger?.warn?.(`dsh-windows-terminal: 本地桥接服务错误：${error instanceof Error ? error.message : String(error)}`)
     })
     server.listen(0, '127.0.0.1', () => {
+      let tempFile = ''
       try {
         fs.mkdirSync(STATE_DIR, { recursive: true })
         const address = server.address()
         const port = typeof address === 'object' && address !== null ? address.port : 0
-        fs.writeFileSync(ENDPOINT_FILE, JSON.stringify({ version: 2, port, token, pid: process.pid }))
+        // 先写临时文件再原子替换，避免 CLI 读到半截 endpoint.json。
+        tempFile = `${ENDPOINT_FILE}.${process.pid}.tmp`
+        fs.writeFileSync(tempFile, JSON.stringify({ version: 2, port, token, pid: process.pid }), { mode: 0o600 })
+        fs.renameSync(tempFile, ENDPOINT_FILE)
+        tempFile = ''
         ctx.logger?.info?.(`dsh-windows-terminal: 独立终端服务已监听 127.0.0.1:${port}`)
       } catch (error) {
+        if (tempFile !== '') { try { fs.unlinkSync(tempFile) } catch {} }
+        diag('endpoint-write-failed', error)
         ctx.logger?.warn?.(`dsh-windows-terminal: 写入端点文件失败：${error instanceof Error ? error.message : String(error)}`)
       }
     })
@@ -1107,7 +1222,9 @@ export function apply(ctx) {
       try {
         const current = JSON.parse(fs.readFileSync(ENDPOINT_FILE, 'utf8'))
         if (current && current.token === token) fs.unlinkSync(ENDPOINT_FILE)
-      } catch {}
+      } catch (error) {
+        if (error && error.code !== 'ENOENT') diag('endpoint-cleanup-failed', error)
+      }
     }
   }, 'dsh-windows-terminal.bridge')
 }

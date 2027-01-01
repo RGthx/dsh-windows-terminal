@@ -20,11 +20,15 @@ const HELP = `dsh-term — dsh-windows-terminal 插件（独立持久终端）�
   node dsh-term.mjs attach [终端 id 或唯一前缀]
       接入一个已存在的插件终端；省略 id 时列出终端供选择（只有一个时直接接入）
   node dsh-term.mjs list
-      列出插件当前持有的终端（id 前缀、状态、控制者、来源、尺寸、标题、目录）
+      列出插件当前持有的终端（id 前缀、状态、控制者、归属、尺寸、标题、目录）
   node dsh-term.mjs read <终端 id 或唯一前缀> [行数]
       只读查看该终端当前屏幕（不接入、不影响控制权）
   node dsh-term.mjs open <终端 id 或唯一前缀>
       启动一个新的 Windows Terminal 窗口并接入该终端（与侧栏“打开 Windows Terminal”按钮相同）
+  node dsh-term.mjs close <终端 id 或唯一前缀>
+      关闭一个插件终端（与侧栏“关闭”按钮相同）
+  node dsh-term.mjs doctor
+      诊断：Node 版本、端点文件、桥接连接与 Host 诊断事件、Windows Terminal 配置状态
   node dsh-term.mjs wt-profile [status|install|remove]
       在 Windows Terminal 中注册/移除「DSH 终端」配置（fragment）；注册后新标签菜单里可直接打开
 
@@ -51,37 +55,65 @@ function connect() {
     const ep = readEndpoint()
     const socket = net.connect({ host: '127.0.0.1', port: ep.port })
     let buffer = ''
+    let connected = false
+    let socketError = null
     const queue = []
     let waiter
     const push = (message) => {
       if (waiter) {
         const wake = waiter
         waiter = undefined
-        wake(message)
+        wake({ ok: true, message })
       } else queue.push(message)
+    }
+    const failWaiter = (error) => {
+      if (waiter) {
+        const wake = waiter
+        waiter = undefined
+        wake({ ok: false, error })
+      } else socketError = error
     }
     socket.setEncoding('utf8')
     socket.on('data', (chunk) => {
       buffer += chunk
+      if (buffer.length > 64 * 1024 * 1024) {
+        failWaiter(new Error('来自 DSH Host 的数据过大'))
+        socket.destroy()
+        return
+      }
       let index
       while ((index = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, index)
         buffer = buffer.slice(index + 1)
         if (!line.trim()) continue
-        try { push(JSON.parse(line)) } catch {}
+        try { push(JSON.parse(line)) } catch { failWaiter(new Error('Host 返回了无法解析的消息')) }
       }
     })
-    socket.once('error', (error) => reject(error))
+    socket.on('error', (error) => {
+      const wrapped = new Error(`无法连接 DSH 终端桥 127.0.0.1:${ep.port}（${error.code || error.message}）。端点文件可能已过期：请确认 DSH 正在运行且已启用 dsh-windows-terminal；可运行 dsh-term doctor 诊断。`)
+      if (!connected) reject(wrapped)
+      else failWaiter(wrapped)
+    })
+    socket.on('close', () => {
+      if (connected) failWaiter(new Error('与 DSH 的连接已断开'))
+    })
     socket.once('connect', () => {
-      socket.off('error', reject)
+      connected = true
       socket.write(JSON.stringify({ op: 'hello', token: ep.token }) + '\n')
       const next = () => new Promise((res, rej) => {
         if (queue.length > 0) { res(queue.shift()); return }
-        const onClose = () => rej(new Error('连接已断开'))
-        socket.once('close', onClose)
-        waiter = (message) => { socket.off('close', onClose); res(message) }
+        if (socketError) { const error = socketError; socketError = null; rej(error); return }
+        if (socket.destroyed) { rej(new Error('与 DSH 的连接已断开')); return }
+        waiter = (result) => { if (result.ok) res(result.message); else rej(result.error) }
       })
-      resolve({ socket, next, send: (message) => { if (!socket.destroyed) socket.write(JSON.stringify(message) + '\n') } })
+      resolve({
+        socket,
+        next,
+        send: (message) => {
+          if (socket.destroyed) return
+          try { socket.write(JSON.stringify(message) + '\n') } catch {}
+        },
+      })
     })
   })
 }
@@ -104,10 +136,11 @@ function printList(terminals) {
     console.log('当前没有存活的插件终端。让 Agent 用 wt_open 打开一个，或运行 dsh-term new 新建一个。')
     return
   }
-  console.log('ID前缀   状态   控制  来源  尺寸      标题 / 目录')
+  console.log('ID前缀   状态   控制  来源  归属      尺寸      标题 / 目录')
   for (const t of terminals) {
     const id = String(t.id)
-    const meta = `${String(t.state).padEnd(6)} ${String(t.control).padEnd(5)} ${String(t.origin).padEnd(5)} ${String(t.cols) + 'x' + String(t.rows)}`
+    const owner = String(t.owner ?? '-').padEnd(8)
+    const meta = `${String(t.state).padEnd(6)} ${String(t.control).padEnd(5)} ${String(t.origin).padEnd(5)} ${owner} ${String(t.cols) + 'x' + String(t.rows)}`
     console.log(`${id.slice(0, 8)}   ${meta}  ${t.title}  @ ${t.cwd ?? ''}`)
   }
   console.log('\n用 dsh-term attach <ID前缀> 接入。')
@@ -165,6 +198,27 @@ async function openCommand(arg) {
   }
 }
 
+async function closeCommand(arg) {
+  if (!arg) { console.error('用法：dsh-term close <终端 id 或唯一前缀>'); process.exit(1) }
+  const c = await connect()
+  try {
+    const ready = await c.next()
+    if (ready.op !== 'ready') { console.error(ready.message || '握手失败'); process.exitCode = 1; return }
+    c.send({ op: 'close', terminalId: arg })
+    for (;;) {
+      const m = await c.next()
+      if (m.op === 'closeResult') {
+        if (m.ok) console.log(`已关闭终端 ${String(m.terminalId).slice(0, 8)}`)
+        else { console.error(m.error || '关闭失败'); process.exitCode = 1 }
+        return
+      }
+      if (m.op === 'error') { console.error(m.message || '关闭失败'); process.exitCode = 1; return }
+    }
+  } finally {
+    c.socket.end()
+  }
+}
+
 async function wtProfileCommand(action) {
   const c = await connect()
   try {
@@ -184,6 +238,70 @@ async function wtProfileCommand(action) {
   } finally {
     c.socket.end()
   }
+}
+
+async function doctorCommand() {
+  let ok = true
+  const nodeMajor = Number(process.versions.node.split('.')[0])
+  console.log(`${nodeMajor >= 18 ? 'OK  ' : 'FAIL'} Node: ${process.version}（要求 >= 18）`)
+  if (nodeMajor < 18) ok = false
+  console.log(`${process.platform === 'win32' ? 'OK  ' : 'FAIL'} 平台: ${process.platform} ${process.arch}`)
+  if (process.platform !== 'win32') ok = false
+  let endpoint
+  try {
+    endpoint = JSON.parse(fs.readFileSync(ENDPOINT_FILE, 'utf8'))
+    if (!endpoint || !Number.isInteger(endpoint.port) || typeof endpoint.token !== 'string') throw new Error('endpoint.json 格式不正确')
+    console.log(`OK   端点文件: ${ENDPOINT_FILE}（127.0.0.1:${endpoint.port}）`)
+  } catch (error) {
+    console.log(`FAIL 端点文件: ${ENDPOINT_FILE} 不可用（${error instanceof Error ? error.message : String(error)}）。请确认 DSH 正在运行且已启用 dsh-windows-terminal`)
+    process.exitCode = 1
+    return
+  }
+  let c
+  try {
+    c = await connect()
+    const ready = await c.next()
+    if (!ready || ready.op !== 'ready') throw new Error(ready?.message || '握手失败')
+    console.log(`OK   终端桥: 已连接（${ready.bridge} v${ready.version}）`)
+  } catch (error) {
+    console.log(`FAIL 终端桥: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+    return
+  }
+  try {
+    c.send({ op: 'diagnostics' })
+    const m = await c.next()
+    if (m.op === 'diagnostics' && m.data) {
+      const d = m.data
+      console.log(`OK   Host: pid=${d.pid}，node=${d.node}，终端数=${d.terminalCount}，已运行 ${d.uptimeSec}s`)
+      if (d.debugLogFile) console.log(`     调试日志（DSH_WT_DEBUG 已开启）: ${d.debugLogFile}`)
+      const entries = Array.isArray(d.diagnostics) ? d.diagnostics : []
+      console.log(`     最近诊断事件（${entries.length}）:`)
+      if (entries.length === 0) console.log('       (无)')
+      for (const entry of entries.slice(-10)) {
+        console.log(`       ${entry.t}  ${entry.event}${entry.detail ? '  ' + entry.detail : ''}`)
+      }
+    } else if (m.op === 'error') {
+      console.log(`     无法读取 Host 诊断：${m.message || '未知错误'}（Host 可能还是旧版本）`)
+    }
+    c.send({ op: 'wtProfile', action: 'status' })
+    for (;;) {
+      const w = await c.next()
+      if (w.op === 'wtProfileResult') {
+        if (w.ok) console.log(`${w.installed ? 'OK  ' : 'WARN'} Windows Terminal 配置: ${w.installed ? '已注册' : '未注册（可选；需要时运行 dsh-term wt-profile install）'}${w.path ? ' ' + w.path : ''}`)
+        else console.log(`WARN Windows Terminal 配置: ${w.error || '检查失败'}`)
+        break
+      }
+      if (w.op === 'error') { console.log(`WARN Windows Terminal 配置: ${w.message || '检查失败'}`); break }
+    }
+  } catch (error) {
+    console.log(`FAIL 诊断信息读取: ${error instanceof Error ? error.message : String(error)}`)
+    ok = false
+  } finally {
+    c.socket.end()
+  }
+  console.log(ok ? '\n结论：基础连接正常。' : '\n结论：发现需要处理的问题（见上）。')
+  if (!ok) process.exitCode = 1
 }
 
 /** attach 不带参数时：列出插件终端并让用户选一个（供 Windows Terminal 的「DSH 终端」配置文件使用）。 */
@@ -272,6 +390,7 @@ async function attachCommand(arg, createNew = false, shellId) {
   let snapshotSize = { cols: 0, rows: 0 }
   let flashText = ''
   let flashTimer
+  let resizeTimer
   let pending = Buffer.alloc(0)
 
   const titleText = () => {
@@ -308,6 +427,7 @@ async function attachCommand(arg, createNew = false, shellId) {
 
   const restore = () => {
     clearTimeout(flashTimer)
+    clearTimeout(resizeTimer)
     try { process.stdin.setRawMode(false) } catch {}
     process.stdin.pause()
     process.stdin.off('data', onInput)
@@ -335,7 +455,11 @@ async function attachCommand(arg, createNew = false, shellId) {
     const d = remoteSize()
     c.send({ op: 'attach', terminalId, cols: d.cols, rows: d.rows })
   }
-  const onResize = () => { if (active && !finished) requestAttach() }
+  const onResize = () => {
+    if (!active || finished) return
+    clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(() => { if (active && !finished) requestAttach() }, 150)
+  }
   const sendInput = (buf, typed = true) => {
     if (finished || buf.length === 0) return
     c.send({ op: 'input', data: buf.toString('utf8'), typed })
@@ -500,28 +624,39 @@ async function attachCommand(arg, createNew = false, shellId) {
   if (process.exitCode) process.exit(process.exitCode)
 }
 
-const [, , command, ...rest] = process.argv
-if (!command || command === 'help' || command === '--help' || command === '-h') {
-  console.log(HELP)
-} else if (command === 'list' || command === 'ls') {
-  await listCommand()
-} else if (command === 'new') {
-  let shellId
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--shell' && rest[i + 1] !== undefined) { shellId = rest[i + 1]; i++ }
-    else if (rest[i].startsWith('--shell=')) shellId = rest[i].slice('--shell='.length)
+async function main() {
+  const [, , command, ...rest] = process.argv
+  if (!command || command === 'help' || command === '--help' || command === '-h') {
+    console.log(HELP)
+  } else if (command === 'list' || command === 'ls') {
+    await listCommand()
+  } else if (command === 'new') {
+    let shellId
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--shell' && rest[i + 1] !== undefined) { shellId = rest[i + 1]; i++ }
+      else if (rest[i].startsWith('--shell=')) shellId = rest[i].slice('--shell='.length)
+    }
+    await attachCommand(undefined, true, shellId)
+  } else if (command === 'attach') {
+    await attachCommand(rest[0])
+  } else if (command === 'read' || command === 'peek') {
+    await readCommand(rest[0], rest[1])
+  } else if (command === 'open') {
+    await openCommand(rest[0])
+  } else if (command === 'close') {
+    await closeCommand(rest[0])
+  } else if (command === 'doctor') {
+    await doctorCommand()
+  } else if (command === 'wt-profile') {
+    await wtProfileCommand(rest[0])
+  } else {
+    console.error(`未知命令：${command}\n`)
+    console.log(HELP)
+    process.exitCode = 1
   }
-  await attachCommand(undefined, true, shellId)
-} else if (command === 'attach') {
-  await attachCommand(rest[0])
-} else if (command === 'read' || command === 'peek') {
-  await readCommand(rest[0], rest[1])
-} else if (command === 'open') {
-  await openCommand(rest[0])
-} else if (command === 'wt-profile') {
-  await wtProfileCommand(rest[0])
-} else {
-  console.error(`未知命令：${command}\n`)
-  console.log(HELP)
-  process.exitCode = 1
 }
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error))
+  process.exitCode = 1
+})

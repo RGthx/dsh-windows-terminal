@@ -1,5 +1,31 @@
 # 更新日志
 
+## 0.5.0 — 2027-01-02
+
+P1：多 Agent 隔离与诊断护栏。
+
+### 多 Agent 归属与隔离
+
+- `wt_open` 把调用方 `exec.agent.id`（SessionId）记为终端 `ownerId`；`wt_list` / `dsh-term list` 显示归属（去掉 `session-` 前缀后前 8 位；用户终端为 `-`）。
+- 仅创建终端的 Agent 会话可 `wt_send` / `wt_signal` / `wt_close`；其它 Agent 会话与用户终端只读（`wt_read` / `wt_wait` / `wt_list`），越权时给出明确错误。
+- 用户终端（`origin=user`）对所有 Agent 只读且不可关闭；新增 `dsh-term close <id>` 与桥接 `close` 操作供用户/CLI 关闭任意终端。
+- 旧终端或无身份调用方保持可写（兼容）；策略抽到 `lib/ownership.mjs` 并新增 `test/ownership.test.mjs`。
+
+### 连接与诊断健壮性
+
+- 端点文件改为写临时文件后原子替换 `endpoint.json`；清理时仅在令牌匹配时删除。
+- 桥接单条消息上限 2MB（超限报错并断开）；单 socket 发送积压超过 4MB 断开慢客户端；`send`/`socket`/`handle` 错误不再静默，写入诊断环形缓冲（最近 200 条）。
+- 新增桥接 `diagnostics` 操作与 Host 诊断事件；设置 `DSH_WT_DEBUG=1` 可把诊断事件 NDJSON 追加到 `~/.dsh/dsh-windows-terminal/debug.log`。
+- CLI `connect()` 处理连接错误与后续 socket error，给出“端点可能过期 / 用 doctor 诊断”的明确信息；顶层命令失败打印简洁错误而非堆栈。
+- 新增 `dsh-term doctor`：检查 Node 版本、平台、端点文件、桥接握手、Host 信息与最近诊断事件、WT 配置状态；有基础连接问题时退出码 1。
+- TUI 窗口 resize 加 150ms 防抖，避免拖动窗口时连续重发 attach。
+
+### 兼容与测试
+
+- `package.json` 增加 `engines.dsh: "^0.4.0-rc.2"`；Host 启动时检查 `ctx.subprocess.spawnTerminal` 是否存在并给出明确错误。
+- 新增 `.github/workflows/test.yml`：`windows-latest` 上 Node 18/22 跑 `npm test`；单测增至 33 个。
+- README / DETAIL 补充归属隔离、`doctor`、诊断、桥接上限与限制说明。
+
 ## 0.4.0 — 2027-01-02
 
 P0：先修会让 Agent 误判或白跑一轮的问题。
