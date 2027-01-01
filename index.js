@@ -329,10 +329,35 @@ export function apply(ctx) {
       const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
       if (text.length === 0) return
       term.lastActivity = Date.now()
-      term.writeChain = term.writeChain.then(() => new Promise((resolve) => {
-        try { term.screen.write(text, resolve) } catch { resolve() }
-      }))
-      broadcastFrame(term, { type: 'output', sequence: ++term.sequence, data: text })
+      // 终端查询（主要是 PSReadLine 的 ESC[6n 光标位置查询）由 Host 用无头屏幕的光标直接回答，
+      // 不转发给 Windows Terminal：既让远端程序拿到正确坐标，也避免终端自动回包被当作用户输入。
+      const pieces = []
+      let rest = text
+      let index
+      while ((index = rest.indexOf('\x1b[6n')) !== -1) {
+        if (index > 0) pieces.push({ kind: 'text', data: rest.slice(0, index) })
+        pieces.push({ kind: 'cpr' })
+        rest = rest.slice(index + 4)
+      }
+      if (rest.length > 0) pieces.push({ kind: 'text', data: rest })
+      const visible = pieces.filter((piece) => piece.kind === 'text').map((piece) => piece.data).join('')
+      if (visible.length > 0) {
+        broadcastFrame(term, { type: 'output', sequence: ++term.sequence, data: visible })
+      }
+      term.writeChain = term.writeChain.then(async () => {
+        for (const piece of pieces) {
+          if (piece.kind === 'text') {
+            await new Promise((resolve) => {
+              try { term.screen.write(piece.data, resolve) } catch { resolve() }
+            })
+          } else if (term.state === 'running') {
+            const buffer = term.screen.buffer.active
+            const row = Math.min(Math.max(1, buffer.cursorY + 1), term.rows)
+            const col = Math.min(Math.max(1, buffer.cursorX + 1), term.cols)
+            try { await term.handle.write(`\x1b[${row};${col}R`) } catch {}
+          }
+        }
+      })
     })
     handle.output.on('error', () => {})
     handle.done.then((outcome) => {

@@ -31,4 +31,4 @@ bin\dsh-term.cmd wt-profile install|status|remove                          :: �
 
 插件自行探测：PowerShell 7（pwsh，经 `cmd /c where pwsh` 绕过 WindowsApps 别名的 stat EACCES）、Windows PowerShell、cmd、Git Bash、WSL 发行版（`wsl.exe -l -q`）。Agent 用 `wt_shells` 查看、`wt_open(shell=...)` 选择；侧栏新建下拉与 `dsh-term new --shell` 同样可选。
 
-限制见包根目录 README.md（进程内持久、不模拟终端应答、依赖 DSH 0.4.0-rc.2 接口、WT fragment 需重启 WT、WSL 冷启动较慢等）。
+限制见包根目录 README.md（进程内持久、仅自应答光标位置查询 `ESC[6n`、依赖 DSH 0.4.0-rc.2 接口、WT fragment 需重启 WT、WSL 冷启动较慢等）。

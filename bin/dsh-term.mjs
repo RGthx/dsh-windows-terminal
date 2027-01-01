@@ -339,18 +339,11 @@ async function attachCommand(arg, createNew = false, shellId) {
     if (finished || buf.length === 0) return
     c.send({ op: 'input', data: buf.toString('utf8'), typed })
   }
-  /** 终端自动生成的应答/报告（不是用户敲的）：焦点、鼠标、光标位置、设备属性、模式报告、窗口尺寸、OSC/DCS/APC 等。 */
-  const isTerminalReply = (seq) => (
-    /^\x1b\[[IO]$/.test(seq) // focus in/out
-    || /^\x1b\[<[0-9;]*[Mm]$/.test(seq) // SGR mouse
-    || /^\x1b\[M/.test(seq) // X10 mouse
-    || /^\x1b\[[0-9]+;[0-9]+R$/.test(seq) // cursor position report
-    || /^\x1b\[[0-9]+n$/.test(seq) // device status report
-    || /^\x1b\[[?>][0-9;]*c$/.test(seq) // device attributes
-    || /^\x1b\[\?[0-9;]*\$[py]$/.test(seq) // DEC mode report
-    || /^\x1b\[[468];[0-9]+;[0-9]+t$/.test(seq) // window size report
-    || /^\x1b\][^\x07]*(?:\x07|\x1b\\)$/.test(seq) // OSC reply
-    || /^\x1b[P_^]/.test(seq) // DCS / APC / PM
+  /** CSI 序列只有在形似用户按键时才算 typed；其它（终端应答/报告/鼠标/焦点等）一律不算用户输入。 */
+  const isUserInputSequence = (seq) => (
+    /^\x1b\[[0-9]*(?:;[0-9]+)*[ABCDHF]$/.test(seq) // 方向键 / Home / End（含修饰键）
+    || /^\x1b\[(?:[1-8]|1[5-9]|2[0-4])~$/.test(seq) // Insert/Delete/PageUp/PageDown/F5-F12
+    || /^\x1b\[20[01]~$/.test(seq) // bracketed paste 起止标记
   )
   const sendHandBack = (confirmed) => { c.send({ op: 'handBack', confirmed }) }
 
@@ -422,8 +415,8 @@ async function attachCommand(arg, createNew = false, shellId) {
           pending = pending.subarray(end + 3)
           continue
         }
-        // 若命中功能键已在前面处理；未命中的完整 CSI 原样转发；终端自动应答不算用户输入
-        sendInput(seq, !isTerminalReply(text))
+        // 若命中功能键已在前面处理；未命中的完整 CSI 原样转发；只有用户按键才算 typed
+        sendInput(seq, isUserInputSequence(text))
         pending = pending.subarray(end)
         continue
       }
@@ -433,8 +426,8 @@ async function attachCommand(arg, createNew = false, shellId) {
         pending = pending.subarray(3)
         continue
       }
-      // 其它 ESC 序列：先转发 ESC，后续字节照常处理
-      sendInput(pending.subarray(0, 1))
+      // 其它 ESC 序列：先转发 ESC，后续字节照常处理；连着的两个 ESC 视为终端应答碎片，不算用户输入
+      sendInput(pending.subarray(0, 1), second !== 0x1b)
       pending = pending.subarray(1)
       continue
     }

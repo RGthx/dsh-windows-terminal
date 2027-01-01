@@ -114,7 +114,7 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **Windows Terminal 配置**：`wt-profile install` 写入 fragment 后，完全退出旧 Windows Terminal 进程并重新以 `wt.exe -p "DSH 终端"` 启动，出现「选择要接入的 DSH 终端」列表（1 wt-pwsh / 2 wt-gitbash / 3 wt-wsl），输入 `1` 回车后成功接入并显示 TUI 状态栏。
 - **冷启动修复**：`wt.exe -w -1 new-tab ...` 在没有任何 WT 窗口时会偶发丢掉命令参数只开出默认 cmd 窗口；改为不带 `-w -1` 的 `wt.exe new-tab ...` 后，冷启动直接由 Host 打开并接入成功。
 - DSH 侧栏：`sidebar.right.pane.tab`（key `dsh-windows-terminal`）与 `conversation.session.header.utilities`（id `dsh-windows-terminal-open`）在运行中的 Web 页面里均为 active；DSH 窗口截图经 CUA 失败（NATIVE_OPERATION 0x80070057），面板视觉呈现由用户侧确认。
-- **输入 `typed` 区分（修复“首次点击进入终端被强制自动接管”）**：终端程序会发 `CSI 6n` 等查询，Windows Terminal 自动回 `ESC[1;1R` 之类应答；旧版把这些应答当用户输入，瞬间切成 `control=user`。现在客户端转发输入带 `typed`：真实键盘/粘贴为 `true`，终端协议应答（光标报告、设备属性、模式报告、焦点 in/out、鼠标、窗口尺寸、OSC/DCS/APC）为 `false`，Host 仅在 `typed !== false` 时切换接管。协议层验证：attach 后 `agent` → 发送 `typed:false` 应答仍为 `agent` → `typed:true` 变为 `user` → `handBack` 恢复 `agent`。
+- **输入 `typed` 区分 + `ESC[6n` 由 Host 自应答（修复“首次点击进入终端被强制自动接管”）**：PowerShell 7（PSReadLine）会反复向终端发 `ESC[6n` 光标位置查询；旧版把这串查询原样转给 Windows Terminal，终端回包经 ConPTY 中转后变成 `ESC ESC[25^` 之类畸形输入，客户端既把它当用户按键（瞬间切成 `control=user`），又扰乱了 PSReadLine。现在 Host 在输出泵里拦截 `ESC[6n`，不转发给 Windows Terminal，而是根据无头 xterm 屏幕的光标位置直接向 PTY 回 `ESC[row;colR`；客户端转发输入仍带 `typed`：真实键盘/粘贴为 `true`，只有方向键/Home/End/Insert/Delete/PageUp/PageDown/F5–F12/bracketed paste 等形似用户按键的 CSI 才算 `typed`，终端应答（光标报告、设备属性、模式报告、焦点 in/out、鼠标、窗口尺寸、OSC/DCS/APC 等）为 `false`，Host 仅在 `typed !== false` 时切换接管。验证：真实 Windows Terminal 中 attach 后 `control=agent`，`wt_send` 正常执行并返回屏幕且仍为 `agent`；协议层 attach → `typed:false` 仍为 `agent` → `typed:true` 变为 `user` → `handBack` 恢复 `agent`。
 
 ## 跨机器使用 / 安装条件
 
@@ -142,7 +142,7 @@ wt.exe new-tab --title "DSH 终端" -- node.exe "<本包目录>\bin\dsh-term.mjs
 - **WT fragment 需要重启 Windows Terminal**：旧 WindowsTerminal 进程（含后台保活进程）在安装 fragment 之前已启动时不会识别新 profile，需完全退出/结束所有 WT 进程后再开。
 - **WSL 冷启动较慢**：`wt_open` 等待启动最多 8 秒；遇到 WSL 首次启动或警告输出时可能较早返回，随后 `wt_read` 才能看到提示符。`wsl:docker-desktop` 也会被列出，但其内可能没有可用的交互 shell。
 - **UI 的 HTTP 接口走浏览器的登录态**：`/api/wt-term/*` 与其他 DSH Web 路由一样要求会话认证，未带凭据的 curl 返回 401；面板经同源 fetch 调用。
-- **不模拟终端应答**：Windows Terminal 客户端不回应终端协议查询（光标位置/设备属性等）；普通 shell/REPL/ssh/分页器可用，个别全屏 TUI 可能异常。
+- **只自应答光标位置查询**：Host 仅拦截并应答 `ESC[6n`（已解决 PSReadLine 的查询循环）；其它终端查询（设备属性、窗口尺寸、DEC 模式报告等）仍不模拟，普通 shell/REPL/ssh/分页器可用，个别全屏 TUI 可能异常。
 - **共享注册表**：所有 Agent 会话共用本插件的终端表，不按 Agent 隔离；`wt_*` 工具对任意 id 生效。
 - **依赖 DSH 0.4.0-rc.2 核心接口**：`ctx.subprocess.spawnTerminal` 与 `ctx.tools.register` 的原始工具定义格式；升级后可能需要适配。
 - **本机信任模型**：端点只绑 `127.0.0.1`，令牌文件在用户目录；同用户进程可读即等同可控制终端。
